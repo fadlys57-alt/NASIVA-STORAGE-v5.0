@@ -515,7 +515,7 @@ int fs_collect_copy_tasks(const char *src_path, const char *dst_path,
         return 0;
     }
 
-    fs_mkdir_p(dst_path);
+    /* Direktori tujuan dibuat saat copy (dengan cache) agar fase Preparing Copy jauh lebih cepat */
 
 #ifdef USE_NTFS
     if (is_ntfs_path(src_path)) {
@@ -678,14 +678,15 @@ unsigned char *fs_read_small_file(const char *path, size_t max_bytes, size_t *ou
     return buf;
 }
 
-#define ASYNC_CHUNK_SIZE (4 * 1024 * 1024) /* 4 MB x 2 double-buffer (8 MB RAM) untuk kecepatan maksimal USB->HDD */
+#define RING_SLOTS       4
+#define ASYNC_CHUNK_SIZE (2 * 1024 * 1024) /* 4 x 2 MB = 8 MB Ring Buffer: USB 2.0 & HDD tidak pernah saling tunggu! */
 
 #ifdef __lv2ppu__
 typedef struct {
     DirectFile      *f_out;
-    uint8_t         *buf[2];
-    volatile size_t  len[2];
-    volatile int     ready[2];
+    uint8_t         *buf[RING_SLOTS];
+    volatile size_t  len[RING_SLOTS];
+    volatile int     ready[RING_SLOTS]; /* 0=kosong, 1=siap tulis */
     volatile int     eof;
     volatile int     err;
 } AsyncWriteCtx;
@@ -694,7 +695,7 @@ static void copy_writer_thread(void *arg) {
     AsyncWriteCtx *ctx = (AsyncWriteCtx *)arg;
     int slot = 0;
     for (;;) {
-        while (!ctx->ready[slot] && !ctx->eof && !ctx->err) usleep(100);
+        while (!ctx->ready[slot] && !ctx->eof && !ctx->err) sysThreadYield();
         __sync_synchronize();
         if (ctx->ready[slot]) {
             if (df_write_all(ctx->f_out, ctx->buf[slot], ctx->len[slot]) != 0) {
@@ -705,7 +706,7 @@ static void copy_writer_thread(void *arg) {
             }
             __sync_synchronize();
             ctx->ready[slot] = 0;
-            slot ^= 1;
+            slot = (slot + 1) & (RING_SLOTS - 1);
         } else if (ctx->eof || ctx->err) {
             break;
         }
@@ -724,15 +725,17 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
     if (summary_out) memset(summary_out, 0, sizeof(*summary_out));
 
     size_t chunk_sz = ASYNC_CHUNK_SIZE;
-    uint8_t *buf0 = (uint8_t *)memalign(64, chunk_sz);
-    uint8_t *buf1 = (uint8_t *)memalign(64, chunk_sz);
-    if (!buf0 || !buf1) {
-        free(buf0); free(buf1);
+    uint8_t *ring[RING_SLOTS] = { NULL, NULL, NULL, NULL };
+    int ring_ok = 1;
+    for (int r = 0; r < RING_SLOTS; r++) {
+        ring[r] = (uint8_t *)memalign(64, chunk_sz);
+        if (!ring[r]) { ring_ok = 0; break; }
+    }
+    if (!ring_ok) {
+        for (int r = 0; r < RING_SLOTS; r++) { free(ring[r]); ring[r] = NULL; }
         chunk_sz = COPY_BUF_SIZE; /* Fallback 1 MB */
-        buf0 = (uint8_t *)memalign(64, chunk_sz);
-        buf1 = (uint8_t *)memalign(64, chunk_sz);
-        if (!buf0) {
-            free(buf1);
+        ring[0] = (uint8_t *)memalign(64, chunk_sz);
+        if (!ring[0]) {
             if (err_out) snprintf(err_out, err_len, "Memori buffer tidak cukup");
             return -1;
         }
@@ -780,9 +783,9 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
             }
         }
 
-        /* Update UI maksimal tiap 0.50 detik (tidak tiap file!) agar ribuan file kecil tidak terhambat VSync */
+        /* Update UI maksimal tiap 0.75 detik (atau file pertama) agar I/O USB->HDD maksimal penuh */
         double now0 = get_time_sec();
-        if (on_progress && (i == 0 || (now0 - last_ui_time) >= 0.50)) {
+        if (on_progress && (i == 0 || (now0 - last_ui_time) >= 0.75)) {
             on_progress(&prog, userdata);
             last_ui_time = now0;
         }
@@ -796,17 +799,16 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
         int num_parts = (abs_parts >= 2) ? abs_parts : 1;
 
 #ifdef __lv2ppu__
-        /* Untuk file besar (> 4 MB), jalankan Async Double-Buffer (USB Read & HDD Write paralel seperti mmCM!) */
-        int use_async = (buf1 != NULL && task->file_size > chunk_sz);
+        /* Untuk semua file > 2 MB, jalankan 4-Slot Async Ring Buffer (USB Read & HDD Write paralel penuh!) */
+        int use_async = (ring_ok && task->file_size > chunk_sz);
         AsyncWriteCtx wctx;
         sys_ppu_thread_t wtid = 0;
         int slot = 0;
         if (use_async) {
             memset(&wctx, 0, sizeof(wctx));
-            wctx.f_out  = &f_out;
-            wctx.buf[0] = buf0;
-            wctx.buf[1] = buf1;
-            if (sysThreadCreate(&wtid, copy_writer_thread, &wctx, 1000, 32 * 1024, THREAD_JOINABLE, "nasiva_wr") != 0) {
+            wctx.f_out = &f_out;
+            for (int r = 0; r < RING_SLOTS; r++) wctx.buf[r] = ring[r];
+            if (sysThreadCreate(&wtid, copy_writer_thread, &wctx, 900, 32 * 1024, THREAD_JOINABLE, "nasiva_wr") != 0) {
                 use_async = 0;
             }
         }
@@ -827,10 +829,9 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
 
             ssize_t nread = 0;
             for (;;) {
-
 #ifdef __lv2ppu__
                 if (use_async) {
-                    while (wctx.ready[slot] && !wctx.err) usleep(100);
+                    while (wctx.ready[slot] && !wctx.err) sysThreadYield();
                     __sync_synchronize();
                     if (wctx.err) {
                         if (err_out) snprintf(err_out, err_len, "Gagal menulis ke HDD (ruang penuh / I/O error)");
@@ -841,13 +842,13 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
                     wctx.len[slot] = (size_t)nread;
                     __sync_synchronize();
                     wctx.ready[slot] = 1;
-                    slot ^= 1;
+                    slot = (slot + 1) & (RING_SLOTS - 1);
                 } else
 #endif
                 {
-                    nread = df_read(&f_in, buf0, chunk_sz);
+                    nread = df_read(&f_in, ring[0], chunk_sz);
                     if (nread <= 0) break;
-                    if (df_write_all(&f_out, buf0, (size_t)nread) != 0) {
+                    if (df_write_all(&f_out, ring[0], (size_t)nread) != 0) {
                         if (err_out) snprintf(err_out, err_len, "Gagal menulis ke HDD (ruang penuh / I/O error)");
                         result = -4; break;
                     }
@@ -857,7 +858,7 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
                 prog.total_copied        += (uint64_t)nread;
 
                 double now = get_time_sec();
-                if ((now - last_ui_time) >= 0.50) {
+                if ((now - last_ui_time) >= 0.75) {
                     double elapsed = now - batch_start;
                     if (elapsed < 0.05) elapsed = 0.05;
                     double bps = (double)prog.total_copied / elapsed;
@@ -918,8 +919,7 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
         if (on_progress) on_progress(&prog, userdata);
     }
 
-    free(buf0);
-    free(buf1);
+    for (int r = 0; r < RING_SLOTS; r++) free(ring[r]);
     return result;
 }
 
