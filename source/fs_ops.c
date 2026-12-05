@@ -13,6 +13,7 @@
 
 #ifdef __lv2ppu__
 #include <sys/file.h>
+#include <lv2/sysfs.h>
 static inline s32 ps3_lv2_link(const char *oldp, const char *newp) {
     lv2syscall2(810, (u64)oldp, (u64)newp);
     return_to_user_prog(s32);
@@ -1204,7 +1205,7 @@ int fs_get_disk_space(const char *path, uint64_t *total_out, uint64_t *free_out)
     }
     u32 bsize = 0;
     u64 fblocks = 0;
-    lv2syscall3(840, (u64)dev, (u64)&bsize, (u64)&fblocks);
+    if (sysFsGetFreeSize(dev, &bsize, &fblocks) != 0) return -1;
     uint64_t fb = (uint64_t)bsize * (uint64_t)fblocks;
     if (free_out) *free_out = fb;
     return (bsize > 0) ? 0 : -1;
@@ -1245,4 +1246,34 @@ uint64_t parse_size_from_name(const char *name) {
         p++;
     }
     return 0;
+}
+
+void fs_get_ps3_sysinfo(Ps3SysInfo *info) {
+    if (!info) return;
+    memset(info, 0, sizeof(*info));
+#ifdef __lv2ppu__
+    /* Suhu CPU (0) & RSX (1) via syscall 383 (sys_game_get_temperature) */
+    u32 t_cpu = 0, t_rsx = 0;
+    { lv2syscall2(383, 0, (u64)&t_cpu); }
+    { lv2syscall2(383, 1, (u64)&t_rsx); }
+    info->cpu_c = (t_cpu > 150) ? (int)(t_cpu >> 24) : (int)t_cpu;
+    info->rsx_c = (t_rsx > 150) ? (int)(t_rsx >> 24) : (int)t_rsx;
+
+    /* Kecepatan kipas (%) via syscall 409 (sys_sm_get_fan_policy) */
+    u8 st = 0, mode = 0, spd = 0, unk = 0;
+    { lv2syscall5(409, 0, (u64)&st, (u64)&mode, (u64)&spd, (u64)&unk); }
+    if (spd > 0) info->fan_pct = ((int)spd * 100 + 127) / 255;
+
+    /* Deteksi PS3HEN via syscall 8 opcode 0x1337 */
+    {
+        lv2syscall1(8, 0x1337);
+        s32 r = (s32)p1;
+        if (r == 0x1337) info->is_hen = 1;
+    }
+
+    /* Memori bebas via syscall 352 (sys_memory_get_user_memory_size) */
+    struct { u32 total; u32 avail; } minfo = { 0, 0 };
+    { lv2syscall1(352, (u64)&minfo); }
+    info->free_ram_bytes = (uint64_t)minfo.avail;
+#endif
 }

@@ -31,6 +31,9 @@ typedef struct {
 
 static volatile int g_running = 1;
 static volatile int g_xmb_open = 0;
+static volatile int g_need_redraw = 0;
+static Ps3SysInfo   g_sysinfo;
+static uint64_t     g_start_ms = 0;
 
 static DeviceItem g_devices[MAX_DEVICES];
 static int        g_dev_count = 0;
@@ -112,15 +115,16 @@ static const char *MENU_ITEMS[] = {
     "Select all",
     "Refresh devices",
     "Eject USB External",
-    "Rebuild Database"
+    "Rebuild Database",
+    "Info Sistem PS3"
 };
-#define MENU_COUNT 14
+#define MENU_COUNT 15
 
 static void sysutil_cb(u64 status, u64 param, void *userdata) {
     (void)param; (void)userdata;
     if (status == SYSUTIL_EXIT_GAME) g_running = 0;
-    else if (status == SYSUTIL_DRAW_BEGIN) g_xmb_open = 1;
-    else if (status == SYSUTIL_DRAW_END)   g_xmb_open = 0;
+    else if (status == SYSUTIL_DRAW_BEGIN) { g_xmb_open = 1; }
+    else if (status == SYSUTIL_DRAW_END)   { g_xmb_open = 0; g_need_redraw = 1; }
 }
 
 static uint64_t now_ms(void) {
@@ -309,20 +313,22 @@ static void draw_main_ui(void) {
     int right_edge = SCREEN_W - PAD_X;
     gfx_text_right(right_edge, PAD_Y + 25, clk, 26.0f, COL_WHITE, 1);
     gfx_rounded_rect(right_edge - 296, PAD_Y + 2, 198, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
-    gfx_text_center(right_edge - 197, PAD_Y + 21, "NASIVA STORAGE v5.4", 13.0f, COL_WHITE, 1);
+    gfx_text_center(right_edge - 197, PAD_Y + 21, "NASIVA STORAGE v5.5", 13.0f, COL_WHITE, 1);
 
-    char sub_r[128], s_hfree[24], s_ufree[24], s_uused[24];
+    char sub_r[160], s_hfree[24], s_ufree[24], s_temp[48] = "";
     format_bytes_str(g_hdd_free, s_hfree, sizeof(s_hfree));
+    if (g_sysinfo.cpu_c > 0 && g_sysinfo.rsx_c > 0) {
+        if (g_sysinfo.fan_pct > 0)
+            snprintf(s_temp, sizeof(s_temp), "CPU:%dC RSX:%dC FAN:%d%% | ", g_sysinfo.cpu_c, g_sysinfo.rsx_c, g_sysinfo.fan_pct);
+        else
+            snprintf(s_temp, sizeof(s_temp), "CPU:%dC RSX:%dC | ", g_sysinfo.cpu_c, g_sysinfo.rsx_c);
+    }
     int on_usb = (g_cur_path[0] != '@' && strncmp(g_cur_path, "/dev_hdd0", 9) != 0);
-    if (on_usb && g_cur_dev_total > 0 && g_cur_dev_total >= g_cur_dev_free) {
-        format_bytes_str(g_cur_dev_total - g_cur_dev_free, s_uused, sizeof(s_uused));
+    if (on_usb && g_cur_dev_free > 0) {
         format_bytes_str(g_cur_dev_free, s_ufree, sizeof(s_ufree));
-        snprintf(sub_r, sizeof(sub_r), "HDD0 Sisa: %s  |  USB Terpakai: %s / Sisa: %s", s_hfree, s_uused, s_ufree);
-    } else if (on_usb && g_cur_dev_free > 0) {
-        format_bytes_str(g_cur_dev_free, s_ufree, sizeof(s_ufree));
-        snprintf(sub_r, sizeof(sub_r), "HDD0 Sisa: %s  |  USB Sisa: %s", s_hfree, s_ufree);
+        snprintf(sub_r, sizeof(sub_r), "%sHDD0: %s | USB: %s", s_temp, s_hfree, s_ufree);
     } else {
-        snprintf(sub_r, sizeof(sub_r), "HDD0 Sisa: %s  |  NTFS: %d drive", s_hfree, fs_get_ntfs_count());
+        snprintf(sub_r, sizeof(sub_r), "%sHDD0 Sisa: %s", s_temp, s_hfree);
     }
     gfx_text_right(right_edge, PAD_Y + 46, sub_r, 13.5f, COL_SILVER, 0);
 
@@ -497,16 +503,16 @@ static void draw_main_ui(void) {
 
     /* --- POPUP OPTIONS MENU --- */
     if (g_focus == 2) {
-        int mx = right_edge - 396, my = 74, mw = 380, mh = 20 + MENU_COUNT * 34;
+        int mx = right_edge - 396, my = 70, mw = 380, mh = 20 + MENU_COUNT * 32;
         gfx_rounded_rect(mx, my, mw, mh, 18, 0xF5101014, COL_WHITE, 2);
         for (int i = 0; i < MENU_COUNT; i++) {
-            int iy = my + 10 + i * 34;
+            int iy = my + 10 + i * 32;
             if (i == g_menu_cur) {
-                gfx_rounded_rect(mx + 14, iy, mw - 28, 29, 8, COL_WHITE, 0, 0);
-                gfx_text_ttf(mx + 28, iy + 20, MENU_ITEMS[i], 15.0f, COL_BLACK, 1);
+                gfx_rounded_rect(mx + 14, iy, mw - 28, 27, 8, COL_WHITE, 0, 0);
+                gfx_text_ttf(mx + 28, iy + 19, MENU_ITEMS[i], 14.5f, COL_BLACK, 1);
             } else {
                 uint32_t col = (i == 7 && g_clip_count == 0) ? COL_GRAY : COL_WHITE;
-                gfx_text_ttf(mx + 28, iy + 20, MENU_ITEMS[i], 15.0f, col, 1);
+                gfx_text_ttf(mx + 28, iy + 19, MENU_ITEMS[i], 14.5f, col, 1);
             }
         }
     }
@@ -678,6 +684,40 @@ static void draw_main_ui(void) {
 
         gfx_rounded_rect(ox + 400, oy + 214, 240, 50, 14, g_modal_btn == 1 ? COL_WHITE : COL_DARK_GRAY, COL_WHITE, 1);
         gfx_text_center(ox + 520, oy + 246, "Batal", 18.0f, g_modal_btn == 1 ? COL_BLACK : COL_WHITE, 1);
+    }
+
+    /* --- MODAL 10: INFO SISTEM PS3 (CPU, RSX, FAN, Uptime, Storage, RAM) --- */
+    if (g_focus == 10) {
+        gfx_blend_rect(0, 0, SCREEN_W, SCREEN_H, COL_BLACK, 180);
+        int ox = 260, oy = 150, ow = 760, oh = 400;
+        gfx_rounded_rect(ox, oy, ow, oh, 20, 0xFF0E0E12, COL_WHITE, 2);
+        gfx_text_center(ox + ow / 2, oy + 48, "Info Sistem PS3", 26.0f, COL_WHITE, 1);
+
+        char l1[96], l2[96], l3[96], l4[96], l5[96];
+        snprintf(l1, sizeof(l1), "CPU: %d C   |   RSX: %d C   |   FAN: %d%%",
+                 g_sysinfo.cpu_c, g_sysinfo.rsx_c, g_sysinfo.fan_pct);
+
+        uint32_t up_sec = (uint32_t)((now_ms() - g_start_ms) / 1000ULL);
+        snprintf(l2, sizeof(l2), "Play Time: %02u:%02u:%02u   |   Mode: %s",
+                 up_sec / 3600, (up_sec % 3600) / 60, up_sec % 60,
+                 g_sysinfo.is_hen ? "PS3HEN" : "CFW / CEX");
+
+        char s_hf[24], s_uf[24], s_ram[24];
+        format_bytes_str(g_hdd_free, s_hf, sizeof(s_hf));
+        format_bytes_str(g_cur_dev_free, s_uf, sizeof(s_uf));
+        format_bytes_str(g_sysinfo.free_ram_bytes, s_ram, sizeof(s_ram));
+        snprintf(l3, sizeof(l3), "System Storage (HDD0): %s free", s_hf);
+        snprintf(l4, sizeof(l4), "Memory (RAM): %s free   |   NTFS: %d drive", s_ram, fs_get_ntfs_count());
+        save_resign_get_info(l5, sizeof(l5));
+
+        gfx_text_ttf(ox + 48, oy + 106, l1, 20.0f, COL_WHITE, 1);
+        gfx_text_ttf(ox + 48, oy + 148, l2, 18.0f, COL_LIGHT, 0);
+        gfx_text_ttf(ox + 48, oy + 190, l3, 18.0f, COL_WHITE, 1);
+        gfx_text_ttf(ox + 48, oy + 232, l4, 17.0f, COL_SILVER, 0);
+        gfx_text_ttf(ox + 48, oy + 274, l5, 16.0f, COL_SILVER, 0);
+
+        gfx_rounded_rect(ox + ow / 2 - 110, oy + oh - 66, 220, 46, 12, COL_WHITE, 0, 0);
+        gfx_text_center(ox + ow / 2, oy + oh - 36, "Tutup (X / O)", 18.0f, COL_BLACK, 1);
     }
 
     /* --- BOTTOM LEGEND --- */
@@ -1381,6 +1421,10 @@ static void run_menu_action(int idx) {
     } else if (idx == 13) {
         g_modal_btn = 0;
         g_focus = 8;
+    } else if (idx == 14) {
+        fs_get_ps3_sysinfo(&g_sysinfo);
+        refresh_disk_space();
+        g_focus = 10;
     }
 }
 
@@ -1409,12 +1453,15 @@ int main(int argc, char *argv[]) {
 
     padInfo pi; padData pd;
     uint32_t prev = 0;
-    uint64_t hold_start = 0, last_rep = 0, last_usb_check = now_ms();
+    g_start_ms = now_ms();
+    fs_get_ps3_sysinfo(&g_sysinfo);
+    uint64_t hold_start = 0, last_rep = 0, last_usb_check = now_ms(), last_sys_check = now_ms();
     int dirty = 1;
     int last_min = -1;
 
     while (g_running) {
         sysUtilCheckCallback();
+        if (g_need_redraw) { dirty = 1; g_need_redraw = 0; }
         ioPadGetInfo(&pi);
         uint32_t btn = 0;
         if (!g_xmb_open && pi.status[0]) {
@@ -1445,6 +1492,11 @@ int main(int argc, char *argv[]) {
         }
         prev = btn;
 
+        if ((t - last_sys_check) > 3000 && !g_xmb_open) {
+            last_sys_check = t;
+            fs_get_ps3_sysinfo(&g_sysinfo);
+            dirty = 1;
+        }
         if ((t - last_usb_check) > 2000 && g_focus < 3) {
             last_usb_check = t;
             uint32_t cur_mask = probe_usb_mask();
@@ -1480,7 +1532,7 @@ int main(int argc, char *argv[]) {
                     else g_focus = 0;
                 }
                 if (p & (1 << 3)) g_focus = 0;
-            } else if (g_focus == 5 || g_focus == 7) {
+            } else if (g_focus == 5 || g_focus == 7 || g_focus == 10) {
                 if (p & ((1 << 2) | (1 << 3))) g_focus = 0;
             } else if (g_focus == 4) {
                 if (p & ((1 << 10) | (1 << 11))) g_modal_btn ^= 1;

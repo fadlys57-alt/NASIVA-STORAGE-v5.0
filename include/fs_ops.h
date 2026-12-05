@@ -126,4 +126,15 @@ int  fs_find_related_game_paths(const char *hdd_root, const InstalledGame *game,
 int      fs_get_disk_space(const char *path, uint64_t *total_out, uint64_t *free_out);
 uint64_t parse_size_from_name(const char *name);
 
+
+typedef struct {
+    int      cpu_c;
+    int      rsx_c;
+    int      fan_pct;
+    int      is_hen;
+    uint64_t free_ram_bytes;
+} Ps3SysInfo;
+
+void fs_get_ps3_sysinfo(Ps3SysInfo *info);
+
 #endif /* PS3FM_FS_OPS_H */
