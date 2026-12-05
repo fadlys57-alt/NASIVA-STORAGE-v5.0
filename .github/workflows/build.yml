@@ -31,6 +31,8 @@ jobs:
           PSL1GHT: /ps3dev
         run: |
           export PATH="${PS3DEV}/bin:${PS3DEV}/ppu/bin:${PS3DEV}/spu/bin:${PATH}"
+          curl -sL "https://bucanero.github.io/apollo-patches/PS3/apollo-ps3-update.zip" -o appdata.zip
+          unzip -o -j appdata.zip "games.conf" -d . && rm -f appdata.zip
           make clean pkg
           ls -lh NASIVA_STORAGE.pkg
 
