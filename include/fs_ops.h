@@ -101,4 +101,25 @@ int  fs_queue_pkg_for_xmb(const char *pkg_path, const char *pkg_name,
 
 int  pkg_is_same_series(const char *name_a, const char *name_b);
 
+
+#define MAX_INSTALLED_GAMES 512
+#define MAX_RELATED_PATHS   16
+
+typedef struct {
+    char     title[128];
+    char     title_id[16];
+    char     category[8];   /* "ISO", "JB", "OFW", "PSN" */
+    char     main_path[MAX_PATH_LEN];
+    uint64_t size;          /* ukuran file ISO atau 0 jika folder */
+    int      related_count; /* jumlah folder gamedata/cache tambahan di /dev_hdd0/game */
+    int      selected;
+} InstalledGame;
+
+int  fs_read_param_sfo(const char *sfo_path, char *title_out, size_t title_len,
+                       char *title_id_out, size_t id_len,
+                       char *category_out, size_t cat_len);
+int  fs_scan_installed_games(const char *hdd_root, InstalledGame *games, int max_games);
+int  fs_find_related_game_paths(const char *hdd_root, const InstalledGame *game,
+                                char out_paths[][MAX_PATH_LEN], int max_paths);
+
 #endif /* PS3FM_FS_OPS_H */

@@ -77,9 +77,18 @@ static int       g_pkg_count = 0;
 static char      g_toast[160] = "";
 static char      g_err_modal_msg[256] = "";
 static CopySummary g_copy_summary;
-static char      g_info_modal_title[64] = "";
-static char      g_info_modal_msg[160] = "";
-static int       g_last_copy_to_game = 0;
+static char          g_info_modal_title[64] = "";
+static char          g_info_modal_msg[160] = "";
+static int           g_last_copy_to_game = 0;
+
+static InstalledGame g_games[MAX_INSTALLED_GAMES];
+static int           g_game_count      = 0;
+static int           g_games_mode      = 0;
+static char          g_del_paths[256][MAX_PATH_LEN];
+static int           g_del_path_count  = 0;
+static int           g_del_game_count  = 0;
+static int           g_del_cache_count = 0;
+static char          g_del_first_title[128] = "";
 
 static const char *MENU_ITEMS[] = {
     "Copy to PS3ISO (HDD0)",
@@ -146,7 +155,22 @@ static int get_file_icon(const FileEntry *e, char *badge_out) {
 
 static void reload_files(void) {
     gfx_clear_cover_cache();
-    g_entry_count = fs_list_dir(g_cur_path, g_entries, MAX_ENTRIES);
+    if (strcmp(g_cur_path, "@GAMES") == 0) {
+        g_games_mode = 1;
+        g_game_count = fs_scan_installed_games("/dev_hdd0", g_games, MAX_INSTALLED_GAMES);
+        g_entry_count = g_game_count;
+        for (int i = 0; i < g_game_count; i++) {
+            memset(&g_entries[i], 0, sizeof(FileEntry));
+            snprintf(g_entries[i].name, sizeof(g_entries[i].name), "%s", g_games[i].title);
+            g_entries[i].size   = g_games[i].size;
+            g_entries[i].is_dir = (strcmp(g_games[i].category, "ISO") != 0) ? 1 : 0;
+            g_entries[i].selected = 0;
+        }
+    } else {
+        g_games_mode = 0;
+        g_game_count = 0;
+        g_entry_count = fs_list_dir(g_cur_path, g_entries, MAX_ENTRIES);
+    }
     if (g_entry_cur >= g_entry_count) g_entry_cur = g_entry_count > 0 ? g_entry_count - 1 : 0;
     if (g_entry_cur < 0) g_entry_cur = 0;
     if (g_entry_scroll > g_entry_cur) g_entry_scroll = g_entry_cur;
@@ -186,6 +210,7 @@ static void rebuild_devices(int rescan_ntfs) {
         }
     }
 
+    add_device("Games",    "LIST","@GAMES",             ICON_DISC);
     add_device("HDD",      "PS3", "/dev_hdd0",          ICON_HDD);
     add_device("PS3ISO",   "ISO", "/dev_hdd0/PS3ISO",   ICON_DISC);
     add_device("game",     "OFW", "/dev_hdd0/game",     ICON_FOLDER);
@@ -219,7 +244,7 @@ static void draw_main_ui(void) {
     int right_edge = SCREEN_W - PAD_X;
     gfx_text_right(right_edge, PAD_Y + 25, clk, 26.0f, COL_WHITE, 1);
     gfx_rounded_rect(right_edge - 296, PAD_Y + 2, 198, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
-    gfx_text_center(right_edge - 197, PAD_Y + 21, "NASIVA STORAGE v5.1", 13.0f, COL_WHITE, 1);
+    gfx_text_center(right_edge - 197, PAD_Y + 21, "NASIVA STORAGE v5.2", 13.0f, COL_WHITE, 1);
 
     char sub_r[64];
     snprintf(sub_r, sizeof(sub_r), "NTFS: %d drive  |  SELECT: Scan USB", fs_get_ntfs_count());
@@ -255,7 +280,8 @@ static void draw_main_ui(void) {
 
     gfx_rounded_rect(fx + 16, fy + 14, fw - 156, 36, 18, COL_PATH_BG, COL_CARD_BDR, 1);
     char disp_path[80];
-    snprintf(disp_path, sizeof(disp_path), "%.58s", g_cur_path);
+    if (g_games_mode) snprintf(disp_path, sizeof(disp_path), "Daftar Game Terpasang (/dev_hdd0)");
+    else              snprintf(disp_path, sizeof(disp_path), "%.58s", g_cur_path);
     gfx_text_ttf(fx + 32, fy + 38, disp_path, 16.0f, COL_WHITE, 1);
 
     int sel_cnt = count_selected_entries();
@@ -286,20 +312,46 @@ static void draw_main_ui(void) {
             }
 
             char bch[4];
-            int ic = get_file_icon(e, bch);
-            const uint32_t *cov = (ic == ICON_ISO) ? gfx_get_iso_cover(g_cur_path, e->name) : NULL;
+            int ic = g_games_mode ? (strcmp(g_games[idx].category, "ISO") == 0 ? ICON_ISO : ICON_FOLDER)
+                                  : get_file_icon(e, bch);
+            if (g_games_mode) bch[0] = '\0';
+            const uint32_t *cov = (!g_games_mode && ic == ICON_ISO) ? gfx_get_iso_cover(g_cur_path, e->name) : NULL;
             if (cov) gfx_blit_rgba(fx + 28, ry + 9, 42, 42, cov);
             else     gfx_draw_icon(fx + 30, ry + 11, 38, ic, bch[0] ? bch : NULL, is_cur);
 
             char nm[64];
             snprintf(nm, sizeof(nm), "%.42s", e->name);
             gfx_text_ttf(fx + 82, ry + 29, nm, 19.0f, is_cur ? COL_BLACK : COL_WHITE, 1);
-            gfx_text_ttf(fx + 82, ry + 49, get_ext_label(e), 14.0f, is_cur ? COL_DARK_GRAY : COL_SILVER, 0);
 
-            if (!e->is_dir) {
-                char sz[32]; format_bytes_str(e->size, sz, sizeof(sz));
-                gfx_text_right(fx + fw - (e->selected ? 74 : 38), ry + 36, sz, 17.0f,
-                               is_cur ? COL_BLACK : COL_LIGHT, 1);
+            if (g_games_mode && idx < g_game_count) {
+                const InstalledGame *gm = &g_games[idx];
+                char sub[96];
+                if (gm->related_count > 0) {
+                    snprintf(sub, sizeof(sub), "%s%s%s  |  +%d gamedata/cache",
+                             gm->title_id[0] ? "[" : "", gm->title_id, gm->title_id[0] ? "] " : "",
+                             gm->related_count);
+                } else {
+                    snprintf(sub, sizeof(sub), "%s%s%s%s",
+                             gm->title_id[0] ? "[" : "", gm->title_id, gm->title_id[0] ? "]  " : "",
+                             gm->category);
+                }
+                gfx_text_ttf(fx + 82, ry + 49, sub, 14.0f, is_cur ? COL_DARK_GRAY : COL_SILVER, 0);
+
+                if (gm->size > 0) {
+                    char sz[32]; format_bytes_str(gm->size, sz, sizeof(sz));
+                    gfx_text_right(fx + fw - (e->selected ? 74 : 38), ry + 36, sz, 17.0f,
+                                   is_cur ? COL_BLACK : COL_LIGHT, 1);
+                } else {
+                    gfx_text_right(fx + fw - (e->selected ? 74 : 38), ry + 36, gm->category, 16.0f,
+                                   is_cur ? COL_BLACK : COL_SILVER, 1);
+                }
+            } else {
+                gfx_text_ttf(fx + 82, ry + 49, get_ext_label(e), 14.0f, is_cur ? COL_DARK_GRAY : COL_SILVER, 0);
+                if (!e->is_dir) {
+                    char sz[32]; format_bytes_str(e->size, sz, sizeof(sz));
+                    gfx_text_right(fx + fw - (e->selected ? 74 : 38), ry + 36, sz, 17.0f,
+                                   is_cur ? COL_BLACK : COL_LIGHT, 1);
+                }
             }
 
             if (e->selected) {
@@ -490,9 +542,36 @@ static void draw_main_ui(void) {
         gfx_text_center(ox + 490, oy + 236, "Batal", 18.0f, g_modal_btn == 1 ? COL_BLACK : COL_WHITE, 1);
     }
 
+    /* --- MODAL 9: KONFIRMASI HAPUS GAME TERPASANG + GAMEDATA / CACHE --- */
+    if (g_focus == 9) {
+        gfx_blend_rect(0, 0, SCREEN_W, SCREEN_H, COL_BLACK, 180);
+        int ox = 270, oy = 185, ow = 740, oh = 310;
+        gfx_rounded_rect(ox, oy, ow, oh, 20, 0xFF0E0E12, COL_WHITE, 2);
+        gfx_text_center(ox + ow / 2, oy + 54, "Hapus Game + Gamedata/Cache?", 26.0f, COL_WHITE, 1);
+
+        char l1[96], l2[128];
+        if (g_del_game_count == 1) snprintf(l1, sizeof(l1), "%.52s", g_del_first_title);
+        else                       snprintf(l1, sizeof(l1), "%d game dipilih untuk dihapus permanen", g_del_game_count);
+        gfx_text_center(ox + ow / 2, oy + 106, l1, 19.0f, COL_WHITE, 1);
+
+        if (g_del_cache_count > 0) {
+            snprintf(l2, sizeof(l2), "Otomatis menghapus +%d folder gamedata/cache terkait (%d item total).",
+                     g_del_cache_count, g_del_path_count);
+        } else {
+            snprintf(l2, sizeof(l2), "Total %d item game akan dihapus permanen dari /dev_hdd0.", g_del_path_count);
+        }
+        gfx_text_center(ox + ow / 2, oy + 144, l2, 16.0f, COL_SILVER, 0);
+
+        gfx_rounded_rect(ox + 100, oy + 214, 240, 50, 14, g_modal_btn == 0 ? COL_WHITE : COL_DARK_GRAY, COL_WHITE, 1);
+        gfx_text_center(ox + 220, oy + 246, "Hapus Permanen", 18.0f, g_modal_btn == 0 ? COL_BLACK : COL_WHITE, 1);
+
+        gfx_rounded_rect(ox + 400, oy + 214, 240, 50, 14, g_modal_btn == 1 ? COL_WHITE : COL_DARK_GRAY, COL_WHITE, 1);
+        gfx_text_center(ox + 520, oy + 246, "Batal", 18.0f, g_modal_btn == 1 ? COL_BLACK : COL_WHITE, 1);
+    }
+
     /* --- BOTTOM LEGEND --- */
     int ly = 666;
-    const char *x_lbl = (g_entry_count > 0 && has_ext(g_entries[g_entry_cur].name, ".pkg")) ? "Instal" : "Buka";
+    const char *x_lbl = g_games_mode ? "Hapus" : ((g_entry_count > 0 && has_ext(g_entries[g_entry_cur].name, ".pkg")) ? "Instal" : "Buka");
     gfx_ps_btn(PAD_X + 12,  ly + 6, 11, PS_BTN_CROSS,    COL_WHITE,     COL_BLACK); gfx_text_ttf(PAD_X + 28,  ly + 11, x_lbl,     14.0f, COL_LIGHT, 1);
     gfx_ps_btn(PAD_X + 102, ly + 6, 11, PS_BTN_CIRCLE,   COL_DARK_GRAY, COL_WHITE); gfx_text_ttf(PAD_X + 118, ly + 11, "Kembali", 14.0f, COL_LIGHT, 1);
     gfx_ps_btn(PAD_X + 206, ly + 6, 11, PS_BTN_SQUARE,   COL_DARK_GRAY, COL_WHITE); gfx_text_ttf(PAD_X + 222, ly + 11, "Tandai",  14.0f, COL_LIGHT, 1);
@@ -911,6 +990,54 @@ static void execute_pkg_queue(void) {
     g_focus = 4; /* Ready to install -> Exit to XMB / Stay here */
 }
 
+static void prepare_delete_installed_games(void) {
+    if (!g_games_mode || g_game_count == 0) return;
+    g_del_path_count  = 0;
+    g_del_game_count  = 0;
+    g_del_cache_count = 0;
+    g_del_first_title[0] = '\0';
+
+    int any = (count_selected_entries() > 0);
+    for (int i = 0; i < g_game_count; i++) {
+        if (any ? g_entries[i].selected : (i == g_entry_cur)) {
+            if (g_del_game_count == 0) snprintf(g_del_first_title, sizeof(g_del_first_title), "%s", g_games[i].title);
+            g_del_game_count++;
+            char rel[MAX_RELATED_PATHS][MAX_PATH_LEN];
+            int rc = fs_find_related_game_paths("/dev_hdd0", &g_games[i], rel, MAX_RELATED_PATHS);
+            for (int r = 0; r < rc && g_del_path_count < 256; r++) {
+                int dup = 0;
+                for (int k = 0; k < g_del_path_count; k++) {
+                    if (strcmp(g_del_paths[k], rel[r]) == 0) { dup = 1; break; }
+                }
+                if (!dup) {
+                    snprintf(g_del_paths[g_del_path_count++], MAX_PATH_LEN, "%s", rel[r]);
+                    if (strcmp(rel[r], g_games[i].main_path) != 0) g_del_cache_count++;
+                }
+            }
+        }
+    }
+
+    if (g_del_path_count > 0) {
+        g_modal_btn = 1; /* Default di Batal agar aman tidak salah pencet */
+        g_focus = 9;
+    }
+}
+
+static void execute_delete_installed_games(void) {
+    int done = 0;
+    for (int i = 0; i < g_del_path_count; i++) {
+        fs_delete_recursive_cb(g_del_paths[i], &done, g_del_path_count, on_delete_progress, NULL);
+    }
+    reload_files();
+    if (g_del_cache_count > 0) {
+        snprintf(g_toast, sizeof(g_toast), "Selesai! %d game (+%d gamedata/cache) dihapus. Rebuild Database jika perlu.",
+                 g_del_game_count, g_del_cache_count);
+    } else {
+        snprintf(g_toast, sizeof(g_toast), "Selesai! %d game dihapus permanen.", g_del_game_count);
+    }
+    g_focus = 0;
+}
+
 static void trigger_rebuild_database(void) {
     show_busy_modal("Rebuild Database...", "Melepas USB aman & menyiapkan Rebuild Database", "PS3 akan restart otomatis...", 100);
     fs_ntfs_unmount_all();
@@ -959,6 +1086,7 @@ static void run_menu_action(int idx) {
         reload_files();
         snprintf(g_toast, sizeof(g_toast), "Folder baru berhasil dibuat.");
     } else if (idx == 8) {
+        if (g_games_mode) { prepare_delete_installed_games(); return; }
         int any = (count_selected_entries() > 0);
         int total_del = any ? count_selected_entries() : (g_entry_count > 0 ? 1 : 0);
         int done = 0;
@@ -1069,7 +1197,14 @@ int main(int argc, char *argv[]) {
             dirty = 1;
             if (p & (1 << 8)) { g_running = 0; break; }
 
-            if (g_focus == 8) {
+            if (g_focus == 9) {
+                if (p & ((1 << 10) | (1 << 11))) g_modal_btn ^= 1;
+                if (p & (1 << 2)) {
+                    if (g_modal_btn == 0) execute_delete_installed_games();
+                    else g_focus = 0;
+                }
+                if (p & (1 << 3)) g_focus = 0;
+            } else if (g_focus == 8) {
                 if (p & ((1 << 10) | (1 << 11))) g_modal_btn ^= 1;
                 if (p & (1 << 2)) {
                     if (g_modal_btn == 0) { trigger_rebuild_database(); break; }
@@ -1128,7 +1263,9 @@ int main(int argc, char *argv[]) {
                     if (g_entry_cur >= g_entry_scroll + VISIBLE_ROWS) g_entry_scroll = g_entry_cur - VISIBLE_ROWS + 1;
                 }
                 if (p & (1 << 2)) {
-                    if (g_entry_count > 0) {
+                    if (g_games_mode) {
+                        prepare_delete_installed_games();
+                    } else if (g_entry_count > 0) {
                         if (g_entries[g_entry_cur].is_dir) {
                             char next[MAX_PATH_LEN];
                             size_t pl = strlen(g_cur_path);

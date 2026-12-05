@@ -902,3 +902,255 @@ int fs_queue_pkg_for_xmb(const char *pkg_path, const char *pkg_name,
     write_raw_file(p_f0, NULL, 0);
     return 0;
 }
+
+/* =========================================================================
+ * PARSER PARAM.SFO (Endian-Safe untuk PS3 Big-Endian) & MANAGER GAME TERPASANG
+ * ========================================================================= */
+static uint16_t rd_le16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t rd_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+int fs_read_param_sfo(const char *sfo_path, char *title_out, size_t title_len,
+                      char *title_id_out, size_t id_len,
+                      char *category_out, size_t cat_len) {
+    if (title_out && title_len > 0)       title_out[0] = '\0';
+    if (title_id_out && id_len > 0)       title_id_out[0] = '\0';
+    if (category_out && cat_len > 0)      category_out[0] = '\0';
+
+    size_t flen = 0;
+    unsigned char *buf = fs_read_small_file(sfo_path, 65536, &flen);
+    if (!buf) return -1;
+    if (flen < 20 || buf[0] != 0x00 || buf[1] != 'P' || buf[2] != 'S' || buf[3] != 'F') {
+        free(buf);
+        return -1;
+    }
+
+    uint32_t key_tbl  = rd_le32(buf + 8);
+    uint32_t data_tbl = rd_le32(buf + 12);
+    uint32_t count    = rd_le32(buf + 16);
+    if (count > 256 || key_tbl >= flen || data_tbl >= flen) {
+        free(buf);
+        return -1;
+    }
+
+    for (uint32_t i = 0; i < count; i++) {
+        size_t off = 20 + (size_t)i * 16;
+        if (off + 16 > flen) break;
+        uint16_t k_off = rd_le16(buf + off + 0);
+        uint32_t d_len = rd_le32(buf + off + 4);
+        uint32_t d_off = rd_le32(buf + off + 12);
+
+        if ((size_t)key_tbl + k_off >= flen) continue;
+        if ((size_t)data_tbl + d_off >= flen) continue;
+
+        const char *key = (const char *)(buf + key_tbl + k_off);
+        const char *val = (const char *)(buf + data_tbl + d_off);
+        size_t avail = flen - ((size_t)data_tbl + d_off);
+        if (d_len > avail) d_len = (uint32_t)avail;
+
+        if (strcmp(key, "TITLE") == 0 && title_out && title_len > 1) {
+            size_t n = d_len < (title_len - 1) ? d_len : (title_len - 1);
+            size_t j = 0;
+            for (size_t k = 0; k < n && val[k] != '\0'; k++) {
+                char ch = val[k];
+                if (ch == '\r' || ch == '\n') ch = ' ';
+                if (ch == ' ' && j > 0 && title_out[j - 1] == ' ') continue;
+                title_out[j++] = ch;
+            }
+            title_out[j] = '\0';
+        } else if (strcmp(key, "TITLE_ID") == 0 && title_id_out && id_len > 1) {
+            size_t n = d_len < (id_len - 1) ? d_len : (id_len - 1);
+            memcpy(title_id_out, val, n);
+            title_id_out[n] = '\0';
+        } else if (strcmp(key, "CATEGORY") == 0 && category_out && cat_len > 1) {
+            size_t n = d_len < (cat_len - 1) ? d_len : (cat_len - 1);
+            memcpy(category_out, val, n);
+            category_out[n] = '\0';
+        }
+    }
+
+    free(buf);
+    return 0;
+}
+
+/* Cek apakah folder_name di /dev_hdd0/game berkaitan dengan title_id game:
+ * 1) Cocok 9 karakter awal (misal BLES01807, BLES01807DATA, BLES01807_INSTALL)
+ * 2) Cocok pasangan CFW2OFW / gamedata dengan region sama + 5 digit angka sama
+ *    (misal NPEB01807 <-> BLES01807, NPEA00057 <-> BCES00057, NPUB31156 <-> BLUS31156)
+ */
+static int is_folder_related_to_tid(const char *folder_name, const char *tid) {
+    if (!folder_name || !tid || strlen(tid) < 9) return 0;
+    if (strcasecmp(folder_name, "NASIVA001") == 0) return 0; /* Jangan pernah hapus diri sendiri */
+    if (strncasecmp(folder_name, tid, 9) == 0) return 1;
+
+    /* Cek pasangan CFW2OFW: 4 huruf prefix PS3 + 5 digit sama + huruf region (index 2) sama */
+    if (strlen(folder_name) >= 9) {
+        char f_tid[10];
+        if (extract_ps3_title_id(folder_name, f_tid)) {
+            char reg_a = (char)toupper((unsigned char)tid[2]);
+            char reg_b = (char)toupper((unsigned char)f_tid[2]);
+            /* Region E=Europe, U=USA, J=Japan, A=Asia/JP, H=Asia */
+            int same_reg = (reg_a == reg_b) ||
+                           ((reg_a == 'A' || reg_a == 'H') && (reg_b == 'A' || reg_b == 'H'));
+            if (same_reg && memcmp(tid + 4, f_tid + 4, 5) == 0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+int fs_find_related_game_paths(const char *hdd_root, const InstalledGame *game,
+                               char out_paths[][MAX_PATH_LEN], int max_paths) {
+    if (!hdd_root || !game || max_paths <= 0) return 0;
+    int cnt = 0;
+
+    /* 1. Path utama game */
+    if (game->main_path[0] && fs_path_exists(game->main_path)) {
+        snprintf(out_paths[cnt++], MAX_PATH_LEN, "%s", game->main_path);
+    }
+
+    if (game->title_id[0] == '\0' || strlen(game->title_id) < 9) return cnt;
+
+    /* 2. Cari semua folder gamedata / patch / cache terkait di <hdd_root>/game */
+    char game_dir[MAX_PATH_LEN];
+    join_path(hdd_root, "game", game_dir, sizeof(game_dir));
+    FileEntry *entries = (FileEntry *)calloc(MAX_ENTRIES, sizeof(FileEntry));
+    if (entries) {
+        int ec = fs_list_dir(game_dir, entries, MAX_ENTRIES);
+        for (int i = 0; i < ec && cnt < max_paths; i++) {
+            if (!entries[i].is_dir) continue;
+            if (!is_folder_related_to_tid(entries[i].name, game->title_id)) continue;
+            char full[MAX_PATH_LEN];
+            join_path(game_dir, entries[i].name, full, sizeof(full));
+            int dup = 0;
+            for (int k = 0; k < cnt; k++) {
+                if (strcmp(out_paths[k], full) == 0) { dup = 1; break; }
+            }
+            if (!dup) snprintf(out_paths[cnt++], MAX_PATH_LEN, "%s", full);
+        }
+        free(entries);
+    }
+
+    /* 3. Cek cache cover / data webMAN di <hdd_root>/tmp/wmtmp jika ada */
+    char wm_dir[MAX_PATH_LEN];
+    join_path(hdd_root, "tmp/wmtmp", wm_dir, sizeof(wm_dir));
+    if (fs_path_exists(wm_dir) && cnt < max_paths) {
+        FileEntry *we = (FileEntry *)calloc(256, sizeof(FileEntry));
+        if (we) {
+            int wc = fs_list_dir(wm_dir, we, 256);
+            for (int i = 0; i < wc && cnt < max_paths; i++) {
+                if (strncasecmp(we[i].name, game->title_id, 9) == 0) {
+                    char full[MAX_PATH_LEN];
+                    join_path(wm_dir, we[i].name, full, sizeof(full));
+                    snprintf(out_paths[cnt++], MAX_PATH_LEN, "%s", full);
+                }
+            }
+            free(we);
+        }
+    }
+
+    return cnt;
+}
+
+static int cmp_installed_games(const void *a, const void *b) {
+    const InstalledGame *ga = (const InstalledGame *)a;
+    const InstalledGame *gb = (const InstalledGame *)b;
+    return strcasecmp(ga->title, gb->title);
+}
+
+int fs_scan_installed_games(const char *hdd_root, InstalledGame *games, int max_games) {
+    if (!hdd_root || !games || max_games <= 0) return 0;
+    int count = 0;
+
+    FileEntry *entries = (FileEntry *)calloc(MAX_ENTRIES, sizeof(FileEntry));
+    if (!entries) return 0;
+
+    /* 1. Scan /dev_hdd0/PS3ISO */
+    char dir_path[MAX_PATH_LEN];
+    join_path(hdd_root, "PS3ISO", dir_path, sizeof(dir_path));
+    int n = fs_list_dir(dir_path, entries, MAX_ENTRIES);
+    for (int i = 0; i < n && count < max_games; i++) {
+        if (entries[i].is_dir) continue;
+        size_t nl = strlen(entries[i].name);
+        if (nl < 5 || (strcasecmp(entries[i].name + nl - 4, ".iso") != 0 &&
+                       strcasecmp(entries[i].name + nl - 4, ".bin") != 0)) continue;
+        InstalledGame *g = &games[count++];
+        memset(g, 0, sizeof(*g));
+        size_t tlen = nl - 4; if (tlen >= sizeof(g->title)) tlen = sizeof(g->title) - 1;
+        memcpy(g->title, entries[i].name, tlen); g->title[tlen] = '\0';
+        extract_ps3_title_id(entries[i].name, g->title_id);
+        strcpy(g->category, "ISO");
+        join_path(dir_path, entries[i].name, g->main_path, sizeof(g->main_path));
+        g->size = entries[i].size;
+    }
+
+    /* 2. Scan /dev_hdd0/GAMES (JB Folder games) */
+    join_path(hdd_root, "GAMES", dir_path, sizeof(dir_path));
+    n = fs_list_dir(dir_path, entries, MAX_ENTRIES);
+    for (int i = 0; i < n && count < max_games; i++) {
+        if (!entries[i].is_dir) continue;
+        char full[MAX_PATH_LEN], sfo[MAX_PATH_LEN];
+        join_path(dir_path, entries[i].name, full, sizeof(full));
+        join_path(full, "PS3_GAME/PARAM.SFO", sfo, sizeof(sfo));
+        InstalledGame *g = &games[count++];
+        memset(g, 0, sizeof(*g));
+        char cat[8] = "";
+        if (fs_read_param_sfo(sfo, g->title, sizeof(g->title), g->title_id, sizeof(g->title_id), cat, sizeof(cat)) != 0 ||
+            g->title[0] == '\0') {
+            snprintf(g->title, sizeof(g->title), "%.120s", entries[i].name);
+            extract_ps3_title_id(entries[i].name, g->title_id);
+        }
+        strcpy(g->category, "JB");
+        snprintf(g->main_path, sizeof(g->main_path), "%s", full);
+    }
+
+    /* 3. Scan /dev_hdd0/game (OFW / PSN / CFW2OFW games - hanya yang playable HG/DG, lewati pure GD cache & NASIVA001) */
+    join_path(hdd_root, "game", dir_path, sizeof(dir_path));
+    n = fs_list_dir(dir_path, entries, MAX_ENTRIES);
+    for (int i = 0; i < n && count < max_games; i++) {
+        if (!entries[i].is_dir) continue;
+        if (strcasecmp(entries[i].name, "NASIVA001") == 0) continue;
+        char full[MAX_PATH_LEN], sfo[MAX_PATH_LEN];
+        join_path(dir_path, entries[i].name, full, sizeof(full));
+        join_path(full, "PARAM.SFO", sfo, sizeof(sfo));
+        if (!fs_path_exists(sfo)) continue;
+
+        char title[128] = "", tid[16] = "", cat[8] = "";
+        if (fs_read_param_sfo(sfo, title, sizeof(title), tid, sizeof(tid), cat, sizeof(cat)) != 0) continue;
+        /* Lewati folder gamedata/update murni (GD); mereka otomatis ikut terhapus bersama game utamanya */
+        if (strcasecmp(cat, "GD") == 0) continue;
+        if (title[0] == '\0') snprintf(title, sizeof(title), "%.120s", entries[i].name);
+        if (tid[0] == '\0') snprintf(tid, sizeof(tid), "%.15s", entries[i].name);
+
+        InstalledGame *g = &games[count++];
+        memset(g, 0, sizeof(*g));
+        snprintf(g->title, sizeof(g->title), "%s", title);
+        snprintf(g->title_id, sizeof(g->title_id), "%s", tid);
+        strcpy(g->category, "OFW");
+        snprintf(g->main_path, sizeof(g->main_path), "%s", full);
+    }
+
+    /* Hitung jumlah folder gamedata/cache tambahan yang berkaitan untuk tiap game */
+    for (int i = 0; i < count; i++) {
+        int rel = 0;
+        if (games[i].title_id[0] != '\0') {
+            for (int j = 0; j < n; j++) {
+                if (!entries[j].is_dir) continue;
+                char full[MAX_PATH_LEN];
+                join_path(dir_path, entries[j].name, full, sizeof(full));
+                if (strcmp(full, games[i].main_path) == 0) continue;
+                if (is_folder_related_to_tid(entries[j].name, games[i].title_id)) rel++;
+            }
+        }
+        games[i].related_count = rel;
+    }
+
+    free(entries);
+    if (count > 1) qsort(games, (size_t)count, sizeof(InstalledGame), cmp_installed_games);
+    return count;
+}
