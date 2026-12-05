@@ -9,6 +9,9 @@
 #include <unistd.h>
 #include <io/pad.h>
 #include <sysutil/sysutil.h>
+#ifdef __lv2ppu__
+#include <sys/file.h>
+#endif
 
 #define MAX_DEVICES   12
 #define MAX_TASKS     65536
@@ -76,6 +79,7 @@ static char      g_err_modal_msg[256] = "";
 static CopySummary g_copy_summary;
 static char      g_info_modal_title[64] = "";
 static char      g_info_modal_msg[160] = "";
+static int       g_last_copy_to_game = 0;
 
 static const char *MENU_ITEMS[] = {
     "Copy to PS3ISO (HDD0)",
@@ -89,9 +93,10 @@ static const char *MENU_ITEMS[] = {
     "Delete",
     "Select all",
     "Refresh devices",
-    "Eject USB External"
+    "Eject USB External",
+    "Rebuild Database"
 };
-#define MENU_COUNT 12
+#define MENU_COUNT 13
 
 static void sysutil_cb(u64 status, u64 param, void *userdata) {
     (void)param; (void)userdata;
@@ -329,16 +334,16 @@ static void draw_main_ui(void) {
 
     /* --- POPUP OPTIONS MENU --- */
     if (g_focus == 2) {
-        int mx = right_edge - 396, my = 82, mw = 380, mh = 24 + MENU_COUNT * 38;
+        int mx = right_edge - 396, my = 78, mw = 380, mh = 24 + MENU_COUNT * 36;
         gfx_rounded_rect(mx, my, mw, mh, 18, 0xF5101014, COL_WHITE, 2);
         for (int i = 0; i < MENU_COUNT; i++) {
-            int iy = my + 12 + i * 38;
+            int iy = my + 12 + i * 36;
             if (i == g_menu_cur) {
-                gfx_rounded_rect(mx + 14, iy, mw - 28, 33, 10, COL_WHITE, 0, 0);
-                gfx_text_ttf(mx + 28, iy + 22, MENU_ITEMS[i], 16.0f, COL_BLACK, 1);
+                gfx_rounded_rect(mx + 14, iy, mw - 28, 31, 9, COL_WHITE, 0, 0);
+                gfx_text_ttf(mx + 28, iy + 21, MENU_ITEMS[i], 15.0f, COL_BLACK, 1);
             } else {
                 uint32_t col = (i == 6 && g_clip_count == 0) ? COL_GRAY : COL_WHITE;
-                gfx_text_ttf(mx + 28, iy + 22, MENU_ITEMS[i], 16.0f, col, 1);
+                gfx_text_ttf(mx + 28, iy + 21, MENU_ITEMS[i], 15.0f, col, 1);
             }
         }
     }
@@ -444,8 +449,16 @@ static void draw_main_ui(void) {
             gfx_text_center(ox + ow / 2, oy + 418, more, 14.0f, COL_SILVER, 0);
         }
 
-        gfx_rounded_rect(ox + ow / 2 - 110, oy + oh - 62, 220, 44, 12, COL_WHITE, 0, 0);
-        gfx_text_center(ox + ow / 2, oy + oh - 34, "Tutup (X / O)", 17.0f, COL_BLACK, 1);
+        if (g_last_copy_to_game) {
+            gfx_rounded_rect(ox + ow / 2 - 245, oy + oh - 62, 220, 44, 12, g_modal_btn == 0 ? COL_WHITE : COL_DARK_GRAY, COL_WHITE, 1);
+            gfx_text_center(ox + ow / 2 - 135, oy + oh - 34, "Tutup", 17.0f, g_modal_btn == 0 ? COL_BLACK : COL_WHITE, 1);
+
+            gfx_rounded_rect(ox + ow / 2 + 25, oy + oh - 62, 220, 44, 12, g_modal_btn == 1 ? COL_WHITE : COL_DARK_GRAY, COL_WHITE, 1);
+            gfx_text_center(ox + ow / 2 + 135, oy + oh - 34, "Rebuild Database", 17.0f, g_modal_btn == 1 ? COL_BLACK : COL_WHITE, 1);
+        } else {
+            gfx_rounded_rect(ox + ow / 2 - 110, oy + oh - 62, 220, 44, 12, COL_WHITE, 0, 0);
+            gfx_text_center(ox + ow / 2, oy + oh - 34, "Tutup (X / O)", 17.0f, COL_BLACK, 1);
+        }
     }
 
     /* --- MODAL 7: INFO EJECT USB AMAN --- */
@@ -459,6 +472,22 @@ static void draw_main_ui(void) {
         gfx_text_center(ox + ow / 2, oy + 148, g_info_modal_msg, 16.0f, COL_SILVER, 0);
         gfx_rounded_rect(ox + 240, oy + 184, 220, 46, 12, COL_WHITE, 0, 0);
         gfx_text_center(ox + 350, oy + 213, "OK (X / O)", 18.0f, COL_BLACK, 1);
+    }
+
+    /* --- MODAL 8: KONFIRMASI REBUILD DATABASE PS3 --- */
+    if (g_focus == 8) {
+        gfx_blend_rect(0, 0, SCREEN_W, SCREEN_H, COL_BLACK, 180);
+        int ox = 290, oy = 190, ow = 700, oh = 300;
+        gfx_rounded_rect(ox, oy, ow, oh, 20, 0xFF0E0E12, COL_WHITE, 2);
+        gfx_text_center(ox + ow / 2, oy + 54, "Rebuild Database PS3?", 26.0f, COL_WHITE, 1);
+        gfx_text_center(ox + ow / 2, oy + 106, "PS3 akan restart otomatis untuk memunculkan game di XMB.", 17.0f, COL_LIGHT, 0);
+        gfx_text_center(ox + ow / 2, oy + 138, "(USB NTFS otomatis di-eject aman sebelum restart)", 15.0f, COL_SILVER, 0);
+
+        gfx_rounded_rect(ox + 90,  oy + 204, 240, 50, 14, g_modal_btn == 0 ? COL_WHITE : COL_DARK_GRAY, COL_WHITE, 1);
+        gfx_text_center(ox + 210, oy + 236, "Rebuild & Restart", 18.0f, g_modal_btn == 0 ? COL_BLACK : COL_WHITE, 1);
+
+        gfx_rounded_rect(ox + 370, oy + 204, 240, 50, 14, g_modal_btn == 1 ? COL_WHITE : COL_DARK_GRAY, COL_WHITE, 1);
+        gfx_text_center(ox + 490, oy + 236, "Batal", 18.0f, g_modal_btn == 1 ? COL_BLACK : COL_WHITE, 1);
     }
 
     /* --- BOTTOM LEGEND --- */
@@ -719,6 +748,8 @@ static void execute_copy_to_dir(const char *target_dir) {
             snprintf(g_toast, sizeof(g_toast), "Selesai! %d game (%s) disalin ke %s",
                      (has_multi_file_folder && dctx && dctx->count > 0) ? dctx->count : task_count, sz, target_dir);
             g_clip_count = 0;
+            g_last_copy_to_game = (strcmp(target_dir, "/dev_hdd0/game") == 0) ? 1 : 0;
+            g_modal_btn = 0;
             g_focus = 6; /* Tampilkan modal ringkasan hasil copy (nama, ukuran, waktu per game!) */
         } else if (rc == 1) {
             snprintf(g_toast, sizeof(g_toast), "Proses dibatalkan oleh pengguna.");
@@ -880,6 +911,26 @@ static void execute_pkg_queue(void) {
     g_focus = 4; /* Ready to install -> Exit to XMB / Stay here */
 }
 
+static void trigger_rebuild_database(void) {
+    show_busy_modal("Rebuild Database...", "Melepas USB aman & menyiapkan Rebuild Database", "PS3 akan restart otomatis...", 100);
+    fs_ntfs_unmount_all();
+    fs_mkdir_p("/dev_hdd0/mms");
+#ifdef __lv2ppu__
+    s32 fd = -1;
+    if (sysLv2FsOpen("/dev_hdd0/mms/db.err",
+                     SYS_O_WRONLY | SYS_O_CREAT | SYS_O_TRUNC, &fd, 0666, NULL, 0) == 0) {
+        const uint8_t flag[4] = { 0x00, 0x00, 0x03, 0xE9 };
+        u64 written = 0;
+        sysLv2FsWrite(fd, flag, 4, &written);
+        sysLv2FsClose(fd);
+    }
+    sysLv2FsUnlink("/dev_hdd0/tmp/turnoff");
+    usleep(300000);
+    lv2syscall3(379, 0x8201, 0, 0);
+#endif
+    g_running = 0;
+}
+
 static void run_menu_action(int idx) {
     g_focus = 0;
     g_toast[0] = '\0';
@@ -937,6 +988,9 @@ static void run_menu_action(int idx) {
         snprintf(g_info_modal_title, sizeof(g_info_modal_title), "USB External Aman Dicabut!");
         snprintf(g_info_modal_msg, sizeof(g_info_modal_msg), "Semua partisi NTFS sudah di-unmount. Silakan cabut kabel HDD USB.");
         g_focus = 7;
+    } else if (idx == 12) {
+        g_modal_btn = 0;
+        g_focus = 8;
     }
 }
 
@@ -1015,7 +1069,21 @@ int main(int argc, char *argv[]) {
             dirty = 1;
             if (p & (1 << 8)) { g_running = 0; break; }
 
-            if (g_focus == 5 || g_focus == 6 || g_focus == 7) {
+            if (g_focus == 8) {
+                if (p & ((1 << 10) | (1 << 11))) g_modal_btn ^= 1;
+                if (p & (1 << 2)) {
+                    if (g_modal_btn == 0) { trigger_rebuild_database(); break; }
+                    else g_focus = 0;
+                }
+                if (p & (1 << 3)) g_focus = 0;
+            } else if (g_focus == 6) {
+                if (g_last_copy_to_game && (p & ((1 << 10) | (1 << 11)))) g_modal_btn ^= 1;
+                if (p & (1 << 2)) {
+                    if (g_last_copy_to_game && g_modal_btn == 1) { g_modal_btn = 0; g_focus = 8; }
+                    else g_focus = 0;
+                }
+                if (p & (1 << 3)) g_focus = 0;
+            } else if (g_focus == 5 || g_focus == 7) {
                 if (p & ((1 << 2) | (1 << 3))) g_focus = 0;
             } else if (g_focus == 4) {
                 if (p & ((1 << 10) | (1 << 11))) g_modal_btn ^= 1;
