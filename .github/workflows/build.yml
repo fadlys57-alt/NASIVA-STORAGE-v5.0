@@ -14,16 +14,18 @@ jobs:
       - name: Install PS3 Toolchain, NTFS, TrueType & Cover Art Engine
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential curl python2
+          sudo apt-get install -y --no-install-recommends build-essential curl python2 fonts-dejavu-core
           sudo mkdir -p /ps3dev
           curl -sL https://github.com/bucanero/ps3toolchain/releases/download/ubuntu-latest-fad3b5fb/ps3dev-ubuntu-latest-2020-08-31.tar.gz | sudo tar xz -C /
-          mkdir -p lib include
+          mkdir -p lib include fonts
+          cp /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf fonts/DejaVuSans.ttf
+          cp /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf fonts/DejaVuSans-Bold.ttf
           curl -sL https://github.com/aldostools/IRISMAN/raw/master/lib/libntfs_ext.a -o lib/libntfs_ext.a
           curl -sL https://github.com/Estwald/libntfs_ext/raw/master/include/ntfs.h -o include/ntfs.h
           curl -sL https://raw.githubusercontent.com/nothings/stb/master/stb_truetype.h -o include/stb_truetype.h
           curl -sL https://raw.githubusercontent.com/nothings/stb/master/stb_image.h -o include/stb_image.h
 
-      - name: Compile NASIVA_STORAGE.pkg (v4.2)
+      - name: Compile NASIVA_STORAGE.pkg (v5.0)
         env:
           PS3DEV: /ps3dev
           PSL1GHT: /ps3dev
@@ -35,6 +37,6 @@ jobs:
       - name: Upload NASIVA_STORAGE.pkg Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NASIVA_STORAGE_v4_2_PKG
+          name: NASIVA_STORAGE_v5_PKG
           path: NASIVA_STORAGE.pkg
           if-no-files-found: error
