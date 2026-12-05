@@ -46,8 +46,24 @@ static int       g_modal_btn = 0; /* 0=Left/Primary, 1=Right/Cancel */
 
 static char      g_clip_paths[MAX_CLIPBOARD][MAX_PATH_LEN];
 static char      g_clip_names[MAX_CLIPBOARD][256];
+static char      g_clip_labels[MAX_CLIPBOARD][256];
 static int       g_clip_count = 0;
 static int       g_clip_is_cut = 0;
+
+typedef struct {
+    char     label[256];
+    int      start_task;   /* 1-based task index awal */
+    int      end_task;     /* 1-based task index akhir */
+    uint64_t bytes_before; /* akumulasi byte antrean sebelum game ini */
+    uint64_t total_bytes;  /* total byte game ini */
+    int      file_count;
+} GameGroup;
+
+typedef struct {
+    GameGroup groups[MAX_COPY_SUMMARY];
+    int       count;
+    int       active;      /* 1 jika menyalin folder game (tampilkan nama folder game di progress) */
+} CopyDisplayCtx;
 
 /* Antrean PKG untuk Confirm & Auto-Install Multi-Part */
 static char      g_pkg_paths[64][MAX_PATH_LEN];
@@ -485,7 +501,7 @@ static void on_delete_progress(int cur_idx, int total_items, const char *name, v
 }
 
 static void render_copy_modal(const CopyProgress *prog, void *userdata) {
-    (void)userdata;
+    const CopyDisplayCtx *dctx = (const CopyDisplayCtx *)userdata;
     sysUtilCheckCallback();
     draw_main_ui();
     gfx_blend_rect(0, 0, SCREEN_W, SCREEN_H, COL_BLACK, 170);
@@ -495,22 +511,46 @@ static void render_copy_modal(const CopyProgress *prog, void *userdata) {
 
     gfx_text_center(ox + ow / 2, oy + 54, g_clip_is_cut ? "Moving" : "Copying", 32.0f, COL_WHITE, 1);
 
+    const char *disp_name = prog->current_name;
+    uint64_t disp_copied  = prog->current_file_copied;
+    uint64_t disp_size    = prog->current_file_size;
     char step_txt[64];
     snprintf(step_txt, sizeof(step_txt), "%d of %d", prog->current_index, prog->total_files);
+
+    if (dctx && dctx->active && dctx->count > 0) {
+        for (int g = 0; g < dctx->count; g++) {
+            const GameGroup *gr = &dctx->groups[g];
+            if (prog->current_index >= gr->start_task && prog->current_index <= gr->end_task) {
+                disp_name = gr->label;
+                disp_size = gr->total_bytes;
+                if (prog->total_copied >= gr->bytes_before) {
+                    disp_copied = prog->total_copied - gr->bytes_before;
+                    if (disp_copied > disp_size) disp_copied = disp_size;
+                } else {
+                    disp_copied = 0;
+                }
+                int f_in_game = prog->current_index - gr->start_task + 1;
+                snprintf(step_txt, sizeof(step_txt), "Game %d of %d  (File %d / %d)",
+                         g + 1, dctx->count, f_in_game, gr->file_count);
+                break;
+            }
+        }
+    }
+
     gfx_text_center(ox + ow / 2, oy + 84, step_txt, 18.0f, COL_SILVER, 1);
 
-    char fn[64]; snprintf(fn, sizeof(fn), "%.54s", prog->current_name);
+    char fn[64]; snprintf(fn, sizeof(fn), "%.54s", disp_name);
     gfx_text_center(ox + ow / 2, oy + 120, fn, 21.0f, COL_WHITE, 1);
 
-    int file_pct = calc_percent_u64(prog->current_file_copied, prog->current_file_size);
+    int file_pct = calc_percent_u64(disp_copied, disp_size);
     gfx_progress_bar(ox + 56, oy + 144, ow - 112, 22, file_pct, COL_WHITE);
 
     char pct_big[16]; snprintf(pct_big, sizeof(pct_big), "%d%%", file_pct);
     gfx_text_center(ox + ow / 2, oy + 206, pct_big, 36.0f, COL_WHITE, 1);
 
     char s_fc[32], s_ft[32], eta[32], stats[160];
-    format_bytes_str(prog->current_file_copied, s_fc, sizeof(s_fc));
-    format_bytes_str(prog->current_file_size, s_ft, sizeof(s_ft));
+    format_bytes_str(disp_copied, s_fc, sizeof(s_fc));
+    format_bytes_str(disp_size, s_ft, sizeof(s_ft));
     format_eta_str(prog->eta_seconds, eta, sizeof(eta));
     snprintf(stats, sizeof(stats), "%s / %s  |  %.1f MB/s  |  %s", s_fc, s_ft, prog->speed_mbps, eta);
     gfx_text_center(ox + ow / 2, oy + 236, stats, 17.0f, COL_SILVER, 1);
@@ -562,6 +602,7 @@ static void queue_clipboard(int is_cut) {
                      (pl > 0 && g_cur_path[pl - 1] == '/') ? "%s%s" : "%s/%s",
                      g_cur_path, g_entries[i].name);
             snprintf(g_clip_names[g_clip_count], 256, "%s", g_entries[i].name);
+            snprintf(g_clip_labels[g_clip_count], 256, "%s", g_entries[i].name);
             g_entries[i].selected = 0;
             g_clip_count++;
         }
@@ -586,6 +627,10 @@ static void execute_copy_to_dir(const char *target_dir) {
     uint64_t total_bytes = 0;
     size_t dl = strlen(target_dir);
 
+    /* Catat rentang task per nama folder game agar progress & laporan Copy Selesai tampil nama game */
+    CopyDisplayCtx *dctx = (CopyDisplayCtx *)calloc(1, sizeof(CopyDisplayCtx));
+    int has_multi_file_folder = 0;
+
     for (int i = 0; i < g_clip_count; i++) {
         /* Hindari duplikasi jika user menandai .iso.0 sekaligus .iso.1 */
         if (is_split_iso_cont(g_clip_paths[i])) {
@@ -599,16 +644,44 @@ static void execute_copy_to_dir(const char *target_dir) {
             }
             if (skip) continue;
         }
+        int prev_tasks = task_count;
+        uint64_t prev_bytes = total_bytes;
         char dst[MAX_PATH_LEN];
         snprintf(dst, sizeof(dst), (dl > 0 && target_dir[dl - 1] == '/') ? "%s%s" : "%s/%s",
                  target_dir, g_clip_names[i]);
         fs_collect_copy_tasks(g_clip_paths[i], dst, tasks, &task_count, alloc_max, &total_bytes);
+
+        int added = task_count - prev_tasks;
+        uint64_t added_bytes = total_bytes - prev_bytes;
+        if (added > 1 || strcmp(g_clip_labels[i], g_clip_names[i]) != 0) has_multi_file_folder = 1;
+
+        if (added > 0 && dctx) {
+            const char *lbl = g_clip_labels[i][0] ? g_clip_labels[i] : g_clip_names[i];
+            if (dctx->count > 0 && strcmp(dctx->groups[dctx->count - 1].label, lbl) == 0) {
+                /* Gabungkan beberapa folder region dari 1 folder game yang sama ke 1 baris laporan */
+                GameGroup *gr = &dctx->groups[dctx->count - 1];
+                gr->end_task    = task_count;
+                gr->total_bytes += added_bytes;
+                gr->file_count  += added;
+            } else if (dctx->count < MAX_COPY_SUMMARY) {
+                GameGroup *gr = &dctx->groups[dctx->count++];
+                snprintf(gr->label, sizeof(gr->label), "%s", lbl);
+                gr->start_task   = prev_tasks + 1;
+                gr->end_task     = task_count;
+                gr->bytes_before = prev_bytes;
+                gr->total_bytes  = added_bytes;
+                gr->file_count   = added;
+            }
+        }
     }
+
+    if (dctx) dctx->active = has_multi_file_folder;
 
     if (task_count >= alloc_max) {
         snprintf(g_err_modal_msg, sizeof(g_err_modal_msg),
                  "Antrean mencapai batas %d file. Bagi copy jadi 2 tahap agar tidak ada file terlewat.", alloc_max);
         g_focus = 5;
+        free(dctx);
         free(tasks);
         reload_files();
         return;
@@ -616,7 +689,7 @@ static void execute_copy_to_dir(const char *target_dir) {
 
     if (task_count > 0) {
         char err[256] = "";
-        int rc = fs_execute_copy_queue(tasks, task_count, total_bytes, render_copy_modal, check_pad_cancel, NULL, &g_copy_summary, err, sizeof(err));
+        int rc = fs_execute_copy_queue(tasks, task_count, total_bytes, render_copy_modal, check_pad_cancel, dctx, &g_copy_summary, err, sizeof(err));
         if (rc == 0) {
             if (g_clip_is_cut) {
                 int done = 0;
@@ -624,8 +697,27 @@ static void execute_copy_to_dir(const char *target_dir) {
                     fs_delete_recursive_cb(g_clip_paths[i], &done, g_clip_count, on_delete_progress, NULL);
                 }
             }
+            if (has_multi_file_folder && dctx && dctx->count > 0) {
+                /* Tampilkan laporan Copy Selesai dengan nama folder gamenya (bukan kode region) */
+                g_copy_summary.count = dctx->count;
+                for (int g = 0; g < dctx->count; g++) {
+                    const GameGroup *gr = &dctx->groups[g];
+                    snprintf(g_copy_summary.items[g].name, 256, "%s", gr->label);
+                    g_copy_summary.items[g].size_bytes = gr->total_bytes;
+                    g_copy_summary.items[g].merged_parts = 0;
+                    if (dctx->count == 1) {
+                        g_copy_summary.items[g].elapsed_sec = g_copy_summary.total_sec;
+                    } else if (total_bytes > 0) {
+                        g_copy_summary.items[g].elapsed_sec =
+                            (uint32_t)(((double)gr->total_bytes / (double)total_bytes) * (double)g_copy_summary.total_sec);
+                    } else {
+                        g_copy_summary.items[g].elapsed_sec = 0;
+                    }
+                }
+            }
             char sz[32]; format_bytes_str(total_bytes, sz, sizeof(sz));
-            snprintf(g_toast, sizeof(g_toast), "Selesai! %d game (%s) disalin ke %s", task_count, sz, target_dir);
+            snprintf(g_toast, sizeof(g_toast), "Selesai! %d game (%s) disalin ke %s",
+                     (has_multi_file_folder && dctx && dctx->count > 0) ? dctx->count : task_count, sz, target_dir);
             g_clip_count = 0;
             g_focus = 6; /* Tampilkan modal ringkasan hasil copy (nama, ukuran, waktu per game!) */
         } else if (rc == 1) {
@@ -638,6 +730,7 @@ static void execute_copy_to_dir(const char *target_dir) {
         snprintf(g_err_modal_msg, sizeof(g_err_modal_msg), "File sumber tidak terbaca. Tekan SELECT untuk refresh USB.");
         g_focus = 5;
     }
+    free(dctx);
     free(tasks);
     reload_files();
 }
@@ -665,10 +758,11 @@ static void execute_copy_to_game(void) {
      * otomatis ambil folder Title ID di dalamnya (misal "NPEA00057") agar langsung
      * masuk ke /dev_hdd0/game/NPEA00057. Jika sudah memilih NPEA00057 langsung,
      * langsung disalin apa adanya. */
-    char (*new_paths)[MAX_PATH_LEN] = calloc(MAX_CLIPBOARD, sizeof(*new_paths));
-    char (*new_names)[256]          = calloc(MAX_CLIPBOARD, sizeof(*new_names));
-    FileEntry *subs                 = calloc(64, sizeof(FileEntry));
-    if (new_paths && new_names && subs) {
+    char (*new_paths)[MAX_PATH_LEN]  = calloc(MAX_CLIPBOARD, sizeof(*new_paths));
+    char (*new_names)[256]           = calloc(MAX_CLIPBOARD, sizeof(*new_names));
+    char (*new_labels)[256]          = calloc(MAX_CLIPBOARD, sizeof(*new_labels));
+    FileEntry *subs                  = calloc(64, sizeof(FileEntry));
+    if (new_paths && new_names && new_labels && subs) {
         int new_cnt = 0;
         for (int i = 0; i < g_clip_count && new_cnt < MAX_CLIPBOARD; i++) {
             int unwrapped = 0;
@@ -676,32 +770,44 @@ static void execute_copy_to_game(void) {
                 int sc = fs_list_dir(g_clip_paths[i], subs, 64);
                 size_t pl = strlen(g_clip_paths[i]);
                 const char *sep = (pl > 0 && g_clip_paths[i][pl - 1] == '/') ? "" : "/";
-                for (int s = 0; s < sc && new_cnt < MAX_CLIPBOARD; s++) {
+                int has_game_sub = 0;
+                for (int s = 0; s < sc; s++) {
                     if (!subs[s].is_dir) continue;
                     char sub_path[MAX_PATH_LEN];
                     snprintf(sub_path, sizeof(sub_path), "%s%s%s", g_clip_paths[i], sep, subs[s].name);
-                    if (is_ps3_game_data_dir(sub_path)) {
-                        snprintf(new_paths[new_cnt], MAX_PATH_LEN, "%s", sub_path);
-                        snprintf(new_names[new_cnt], 256, "%s", subs[s].name);
+                    if (is_ps3_game_data_dir(sub_path)) { has_game_sub = 1; break; }
+                }
+                if (has_game_sub) {
+                    /* Ambil SEMUA folder isi di dalam folder game (misal NPEA00057 / BLESxxxx + folder DATA-nya)
+                     * untuk masuk ke /dev_hdd0/game/, sambil tetap menampilkan nama folder gamenya di progress & laporan */
+                    for (int s = 0; s < sc && new_cnt < MAX_CLIPBOARD; s++) {
+                        if (!subs[s].is_dir) continue;
+                        if (subs[s].name[0] == '.') continue;
+                        snprintf(new_paths[new_cnt],  MAX_PATH_LEN, "%s%s%s", g_clip_paths[i], sep, subs[s].name);
+                        snprintf(new_names[new_cnt],  256, "%s", subs[s].name);
+                        snprintf(new_labels[new_cnt], 256, "%s", g_clip_names[i]);
                         new_cnt++;
                         unwrapped = 1;
                     }
                 }
             }
             if (!unwrapped && new_cnt < MAX_CLIPBOARD) {
-                snprintf(new_paths[new_cnt], MAX_PATH_LEN, "%s", g_clip_paths[i]);
-                snprintf(new_names[new_cnt], 256, "%s", g_clip_names[i]);
+                snprintf(new_paths[new_cnt],  MAX_PATH_LEN, "%s", g_clip_paths[i]);
+                snprintf(new_names[new_cnt],  256, "%s", g_clip_names[i]);
+                snprintf(new_labels[new_cnt], 256, "%s", g_clip_names[i]);
                 new_cnt++;
             }
         }
         if (new_cnt > 0) {
-            memcpy(g_clip_paths, new_paths, (size_t)new_cnt * sizeof(*new_paths));
-            memcpy(g_clip_names, new_names, (size_t)new_cnt * sizeof(*new_names));
+            memcpy(g_clip_paths,  new_paths,  (size_t)new_cnt * sizeof(*new_paths));
+            memcpy(g_clip_names,  new_names,  (size_t)new_cnt * sizeof(*new_names));
+            memcpy(g_clip_labels, new_labels, (size_t)new_cnt * sizeof(*new_labels));
             g_clip_count = new_cnt;
         }
     }
     free(new_paths);
     free(new_names);
+    free(new_labels);
     free(subs);
 
     execute_copy_to_dir("/dev_hdd0/game");
