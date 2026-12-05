@@ -175,27 +175,6 @@ static void refresh_disk_space(void) {
     }
 }
 
-static uint64_t calc_folder_bytes(const char *path, int depth) {
-    if (depth > 6) return 0;
-    FileEntry *arr = (FileEntry *)calloc(512, sizeof(FileEntry));
-    if (!arr) return 0;
-    int n = fs_list_dir(path, arr, 512);
-    uint64_t total = 0;
-    size_t pl = strlen(path);
-    const char *sep = (pl > 0 && path[pl - 1] == '/') ? "" : "/";
-    for (int i = 0; i < n; i++) {
-        if (!arr[i].is_dir) {
-            total += arr[i].size;
-        } else {
-            char sub[MAX_PATH_LEN];
-            snprintf(sub, sizeof(sub), "%s%s%s", path, sep, arr[i].name);
-            total += calc_folder_bytes(sub, depth + 1);
-        }
-    }
-    free(arr);
-    return total;
-}
-
 static uint64_t calc_selected_bytes(void) {
     uint64_t tot = 0;
     for (int i = 0; i < g_entry_count; i++) {
@@ -1609,16 +1588,9 @@ int main(int argc, char *argv[]) {
                         FileEntry *fe = &g_entries[g_entry_cur];
                         fe->selected ^= 1;
                         if (fe->selected && fe->is_dir && fe->size == 0 && !g_games_mode && !g_saves_mode) {
+                            /* Ambil ukuran dari tag nama folder [X,XX GB] secara instan (0 ms, tanpa lag scan USB!) */
                             uint64_t tagged = parse_size_from_name(fe->name);
-                            if (tagged > 0) {
-                                fe->size = tagged;
-                            } else {
-                                char fpath[MAX_PATH_LEN];
-                                size_t pl = strlen(g_cur_path);
-                                snprintf(fpath, sizeof(fpath), (pl > 0 && g_cur_path[pl - 1] == '/') ? "%s%s" : "%s/%s",
-                                         g_cur_path, fe->name);
-                                fe->size = calc_folder_bytes(fpath, 0);
-                            }
+                            if (tagged > 0) fe->size = tagged;
                         }
                         if (g_entry_cur + 1 < g_entry_count) g_entry_cur++;
                         if (g_entry_cur >= g_entry_scroll + VISIBLE_ROWS) g_entry_scroll = g_entry_cur - VISIBLE_ROWS + 1;
