@@ -58,16 +58,21 @@ void format_duration_str(uint32_t seconds, char *out, size_t out_len) {
     else            snprintf(out, out_len, "%ud", s);
 }
 
-int is_split_iso_first(const char *path, char *base_iso_out, size_t out_len) {
+/* Mengembalikan 1 jika *.0 (1 digit), 2 jika *.00 (2 digit), 0 jika bukan split file pertama */
+int is_split_iso_first(const char *path, char *base_out, size_t out_len) {
     if (!path) return 0;
     size_t len = strlen(path);
-    /* Mendukung *.iso.0 dan *.ISO.0 */
-    if (len > 6 && strcasecmp(path + len - 6, ".iso.0") == 0) {
-        if (base_iso_out && out_len > 0) {
-            size_t copy_len = len - 2; /* Hapus ".0", sisakan ".iso" */
-            if (copy_len >= out_len) copy_len = out_len - 1;
-            memcpy(base_iso_out, path, copy_len);
-            base_iso_out[copy_len] = '\0';
+    if (len > 3 && strcmp(path + len - 3, ".00") == 0) {
+        if (base_out && out_len > 0) {
+            size_t n = len - 3; if (n >= out_len) n = out_len - 1;
+            memcpy(base_out, path, n); base_out[n] = '\0';
+        }
+        return 2;
+    }
+    if (len > 2 && strcmp(path + len - 2, ".0") == 0) {
+        if (base_out && out_len > 0) {
+            size_t n = len - 2; if (n >= out_len) n = out_len - 1;
+            memcpy(base_out, path, n); base_out[n] = '\0';
         }
         return 1;
     }
@@ -77,16 +82,11 @@ int is_split_iso_first(const char *path, char *base_iso_out, size_t out_len) {
 int is_split_iso_cont(const char *path) {
     if (!path) return 0;
     const char *dot = strrchr(path, '.');
-    if (!dot || dot < path + 4) return 0;
-    /* Cek pola *.iso.<angka >= 1> */
-    if (dot[1] == '\0') return 0;
+    if (!dot || dot == path || dot[1] == '\0') return 0;
     for (const char *p = dot + 1; *p; p++) {
         if (!isdigit((unsigned char)*p)) return 0;
     }
-    int part_num = atoi(dot + 1);
-    if (part_num <= 0) return 0;
-    if (strncasecmp(dot - 4, ".iso", 4) == 0) return 1;
-    return 0;
+    return (atoi(dot + 1) > 0) ? 1 : 0;
 }
 
 int extract_ps3_title_id(const char *filename, char out_id[10]) {
@@ -415,13 +415,13 @@ int fs_collect_copy_tasks(const char *src_path, const char *dst_path,
         /* Izinkan tes host untuk memverifikasi auto-merge juga */
         dst_is_hdd = 1;
 #endif
-        if (dst_is_hdd && is_split_iso_first(src_path, src_base, sizeof(src_base)) &&
-            is_split_iso_first(dst_path, dst_base, sizeof(dst_base))) {
+        int split_fmt = is_split_iso_first(src_path, src_base, sizeof(src_base));
+        if (dst_is_hdd && split_fmt > 0 && is_split_iso_first(dst_path, dst_base, sizeof(dst_base)) > 0) {
             uint64_t merged_sz = fsz;
             int parts = 1;
             for (int p = 1; p < MAX_SPLIT_PARTS; p++) {
                 char part_path[MAX_PATH_LEN];
-                snprintf(part_path, sizeof(part_path), "%s.%d", src_base, p);
+                snprintf(part_path, sizeof(part_path), (split_fmt == 2) ? "%s.%02d" : "%s.%d", src_base, p);
                 uint64_t psz = 0; int pdir = 0;
                 if (fs_stat_size(part_path, &psz, &pdir) == 0 && !pdir) {
                     merged_sz += psz;
@@ -431,11 +431,16 @@ int fs_collect_copy_tasks(const char *src_path, const char *dst_path,
                 }
             }
             if (parts >= 2) {
+                /* Pastikan hasil gabungan selalu berakhiran .iso */
+                size_t dlen = strlen(dst_base);
+                if (dlen < 4 || strcasecmp(dst_base + dlen - 4, ".iso") != 0) {
+                    strncat(dst_base, ".iso", sizeof(dst_base) - dlen - 1);
+                }
                 CopyTask *t = &tasks[*task_count];
                 strncpy(t->src_path, src_base, MAX_PATH_LEN - 1); t->src_path[MAX_PATH_LEN - 1] = '\0';
                 strncpy(t->dst_path, dst_base, MAX_PATH_LEN - 1); t->dst_path[MAX_PATH_LEN - 1] = '\0';
                 t->file_size   = merged_sz;
-                t->split_parts = parts;
+                t->split_parts = (split_fmt == 2) ? -parts : parts; /* negatif = format 2-digit .00/.01 */
                 *total_bytes_out += merged_sz;
                 (*task_count)++;
                 return 0;
@@ -649,8 +654,9 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
 
         const char *slash = strrchr(task->dst_path, '/');
         const char *disp_name = slash ? (slash + 1) : task->dst_path;
-        if (task->split_parts >= 2) {
-            snprintf(prog.current_name, sizeof(prog.current_name), "%.200s (Merge %d parts)", disp_name, task->split_parts);
+        int abs_parts = task->split_parts < 0 ? -task->split_parts : task->split_parts;
+        if (abs_parts >= 2) {
+            snprintf(prog.current_name, sizeof(prog.current_name), "%.200s (Merge %d parts)", disp_name, abs_parts);
         } else {
             snprintf(prog.current_name, sizeof(prog.current_name), "%.250s", disp_name);
         }
@@ -669,11 +675,12 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
             result = -3; break;
         }
 
-        int num_parts = (task->split_parts >= 2) ? task->split_parts : 1;
+        int num_parts = (abs_parts >= 2) ? abs_parts : 1;
         for (int p = 0; p < num_parts; p++) {
             char cur_src[MAX_PATH_LEN];
-            if (task->split_parts >= 2) snprintf(cur_src, sizeof(cur_src), "%s.%d", task->src_path, p);
-            else                        snprintf(cur_src, sizeof(cur_src), "%s", task->src_path);
+            if (task->split_parts <= -2)     snprintf(cur_src, sizeof(cur_src), "%s.%02d", task->src_path, p);
+            else if (task->split_parts >= 2) snprintf(cur_src, sizeof(cur_src), "%s.%d", task->src_path, p);
+            else                             snprintf(cur_src, sizeof(cur_src), "%s", task->src_path);
 
             DirectFile f_in;
             if (df_open_read(&f_in, cur_src) != 0) {
@@ -728,7 +735,7 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
             snprintf(si->name, sizeof(si->name), "%.250s", disp_name);
             si->size_bytes   = task->file_size;
             si->elapsed_sec  = (uint32_t)(get_time_sec() - file_start + 0.5);
-            si->merged_parts = task->split_parts;
+            si->merged_parts = abs_parts;
         }
     }
 
