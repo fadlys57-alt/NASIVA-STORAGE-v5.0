@@ -11,7 +11,7 @@
 #include <sysutil/sysutil.h>
 
 #define MAX_DEVICES   12
-#define MAX_TASKS     16384
+#define MAX_TASKS     65536
 #define MAX_CLIPBOARD 256
 #define VISIBLE_ROWS  7
 
@@ -574,7 +574,10 @@ static void execute_copy_to_dir(const char *target_dir) {
     if (g_clip_count == 0) return;
     fs_mkdir_p(target_dir);
 
-    CopyTask *tasks = (CopyTask *)calloc(MAX_TASKS, sizeof(CopyTask));
+    int alloc_max = MAX_TASKS;
+    CopyTask *tasks = (CopyTask *)calloc((size_t)alloc_max, sizeof(CopyTask));
+    if (!tasks) { alloc_max = 32768; tasks = (CopyTask *)calloc((size_t)alloc_max, sizeof(CopyTask)); }
+    if (!tasks) { alloc_max = 16384; tasks = (CopyTask *)calloc((size_t)alloc_max, sizeof(CopyTask)); }
     if (!tasks) return;
 
     show_busy_modal("Preparing Copy...", "Menghitung total ukuran file antrean", target_dir, -1);
@@ -599,7 +602,16 @@ static void execute_copy_to_dir(const char *target_dir) {
         char dst[MAX_PATH_LEN];
         snprintf(dst, sizeof(dst), (dl > 0 && target_dir[dl - 1] == '/') ? "%s%s" : "%s/%s",
                  target_dir, g_clip_names[i]);
-        fs_collect_copy_tasks(g_clip_paths[i], dst, tasks, &task_count, MAX_TASKS, &total_bytes);
+        fs_collect_copy_tasks(g_clip_paths[i], dst, tasks, &task_count, alloc_max, &total_bytes);
+    }
+
+    if (task_count >= alloc_max) {
+        snprintf(g_err_modal_msg, sizeof(g_err_modal_msg),
+                 "Antrean mencapai batas %d file. Bagi copy jadi 2 tahap agar tidak ada file terlewat.", alloc_max);
+        g_focus = 5;
+        free(tasks);
+        reload_files();
+        return;
     }
 
     if (task_count > 0) {
