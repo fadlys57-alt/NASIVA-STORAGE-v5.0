@@ -122,4 +122,8 @@ int  fs_scan_installed_games(const char *hdd_root, InstalledGame *games, int max
 int  fs_find_related_game_paths(const char *hdd_root, const InstalledGame *game,
                                 char out_paths[][MAX_PATH_LEN], int max_paths);
 
+
+int      fs_get_disk_space(const char *path, uint64_t *total_out, uint64_t *free_out);
+uint64_t parse_size_from_name(const char *name);
+
 #endif /* PS3FM_FS_OPS_H */

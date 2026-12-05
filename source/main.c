@@ -81,6 +81,9 @@ static CopySummary g_copy_summary;
 static char          g_info_modal_title[64] = "";
 static char          g_info_modal_msg[160] = "";
 static int           g_last_copy_to_game = 0;
+static uint64_t      g_hdd_free          = 0;
+static uint64_t      g_cur_dev_total     = 0;
+static uint64_t      g_cur_dev_free      = 0;
 
 static InstalledGame g_games[MAX_INSTALLED_GAMES];
 static int           g_game_count      = 0;
@@ -159,6 +162,29 @@ static int get_file_icon(const FileEntry *e, char *badge_out) {
     return ICON_FILE;
 }
 
+static void refresh_disk_space(void) {
+    fs_get_disk_space("/dev_hdd0/", NULL, &g_hdd_free);
+    if (g_cur_path[0] == '@' || strncmp(g_cur_path, "/dev_hdd0", 9) == 0) {
+        g_cur_dev_total = 0;
+        g_cur_dev_free  = g_hdd_free;
+    } else {
+        fs_get_disk_space(g_cur_path, &g_cur_dev_total, &g_cur_dev_free);
+    }
+}
+
+static uint64_t calc_selected_bytes(void) {
+    uint64_t tot = 0;
+    for (int i = 0; i < g_entry_count; i++) {
+        if (!g_entries[i].selected) continue;
+        if (!g_entries[i].is_dir) {
+            tot += g_entries[i].size;
+        } else {
+            tot += parse_size_from_name(g_entries[i].name);
+        }
+    }
+    return tot;
+}
+
 static void reload_files(void) {
     gfx_clear_cover_cache();
     if (strcmp(g_cur_path, "@GAMES") == 0) {
@@ -212,6 +238,7 @@ static void reload_files(void) {
     if (g_entry_cur < 0) g_entry_cur = 0;
     if (g_entry_scroll > g_entry_cur) g_entry_scroll = g_entry_cur;
     if (g_entry_count <= VISIBLE_ROWS) g_entry_scroll = 0;
+    refresh_disk_space();
 }
 
 static void add_device(const char *label, const char *tag, const char *path, int icon) {
@@ -247,12 +274,12 @@ static void rebuild_devices(int rescan_ntfs) {
         }
     }
 
-    add_device("Games",    "LIST","@GAMES",             ICON_DISC);
-    add_device("Savedata", "SAVE","@SAVES",             ICON_FOLDER);
-    add_device("HDD",      "PS3", "/dev_hdd0",          ICON_HDD);
-    add_device("PS3ISO",   "ISO", "/dev_hdd0/PS3ISO",   ICON_DISC);
-    add_device("game",     "OFW", "/dev_hdd0/game",     ICON_FOLDER);
-    add_device("packages", "PS3", "/dev_hdd0/packages", ICON_PKG);
+    add_device("GAME INTERNAL",     "LIST", "@GAMES",             ICON_DISC);
+    add_device("SAVEDATA INTERNAL", "SAVE", "@SAVES",             ICON_FOLDER);
+    add_device("HDD0",              "PS3",  "/dev_hdd0",          ICON_HDD);
+    add_device("PS3ISO",            "ISO",  "/dev_hdd0/PS3ISO",   ICON_DISC);
+    add_device("game internal",     "OFW",  "/dev_hdd0/game",     ICON_FOLDER);
+    add_device("packages",          "PS3",  "/dev_hdd0/packages", ICON_PKG);
 
     if (g_dev_cur >= g_dev_count) g_dev_cur = 0;
 }
@@ -282,11 +309,22 @@ static void draw_main_ui(void) {
     int right_edge = SCREEN_W - PAD_X;
     gfx_text_right(right_edge, PAD_Y + 25, clk, 26.0f, COL_WHITE, 1);
     gfx_rounded_rect(right_edge - 296, PAD_Y + 2, 198, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
-    gfx_text_center(right_edge - 197, PAD_Y + 21, "NASIVA STORAGE v5.3", 13.0f, COL_WHITE, 1);
+    gfx_text_center(right_edge - 197, PAD_Y + 21, "NASIVA STORAGE v5.4", 13.0f, COL_WHITE, 1);
 
-    char sub_r[64];
-    snprintf(sub_r, sizeof(sub_r), "NTFS: %d drive  |  SELECT: Scan USB", fs_get_ntfs_count());
-    gfx_text_right(right_edge, PAD_Y + 46, sub_r, 14.0f, COL_SILVER, 0);
+    char sub_r[128], s_hfree[24], s_ufree[24], s_uused[24];
+    format_bytes_str(g_hdd_free, s_hfree, sizeof(s_hfree));
+    int on_usb = (g_cur_path[0] != '@' && strncmp(g_cur_path, "/dev_hdd0", 9) != 0);
+    if (on_usb && g_cur_dev_total > 0 && g_cur_dev_total >= g_cur_dev_free) {
+        format_bytes_str(g_cur_dev_total - g_cur_dev_free, s_uused, sizeof(s_uused));
+        format_bytes_str(g_cur_dev_free, s_ufree, sizeof(s_ufree));
+        snprintf(sub_r, sizeof(sub_r), "HDD0 Sisa: %s  |  USB Terpakai: %s / Sisa: %s", s_hfree, s_uused, s_ufree);
+    } else if (on_usb && g_cur_dev_free > 0) {
+        format_bytes_str(g_cur_dev_free, s_ufree, sizeof(s_ufree));
+        snprintf(sub_r, sizeof(sub_r), "HDD0 Sisa: %s  |  USB Sisa: %s", s_hfree, s_ufree);
+    } else {
+        snprintf(sub_r, sizeof(sub_r), "HDD0 Sisa: %s  |  NTFS: %d drive", s_hfree, fs_get_ntfs_count());
+    }
+    gfx_text_right(right_edge, PAD_Y + 46, sub_r, 13.5f, COL_SILVER, 0);
 
     /* --- LEFT SIDEBAR (DEVICES) --- */
     int sx = PAD_X, sy = 88, sw = 286, sh = 556;
@@ -302,7 +340,7 @@ static void draw_main_ui(void) {
         else if (is_cur) gfx_rounded_rect(sx + 12, dy, sw - 24, 44, 12, COL_ROW_SEL, COL_SILVER, 1);
 
         gfx_draw_icon(sx + 24, dy + 10, 22, g_devices[i].icon, NULL, inv);
-        gfx_text_ttf(sx + 54, dy + 28, g_devices[i].label, 17.0f, inv ? COL_BLACK : COL_WHITE, is_cur ? 1 : 0);
+        gfx_text_ttf(sx + 52, dy + 27, g_devices[i].label, 13.5f, inv ? COL_BLACK : COL_WHITE, is_cur ? 1 : 0);
         gfx_tag_pill(sx + sw - 74, dy + 10, 52, 24,
                      inv ? COL_BLACK : COL_DARK_GRAY,
                      inv ? COL_WHITE : COL_LIGHT,
@@ -424,16 +462,36 @@ static void draw_main_ui(void) {
         }
     }
 
-    if (g_clip_count > 0 || g_toast[0] != '\0') {
+    if (sel_cnt > 0 || g_clip_count > 0 || g_toast[0] != '\0') {
         int by = fy + fh - 42;
-        gfx_rounded_rect(fx + 16, by, fw - 32, 30, 15, COL_PATH_BG, COL_CARD_BDR, 1);
-        if (g_toast[0] != '\0') {
-            gfx_text_ttf(fx + 32, by + 20, g_toast, 14.0f, COL_WHITE, 1);
+        if (sel_cnt > 0) {
+            uint64_t sel_b = calc_selected_bytes();
+            int over = (g_hdd_free > 0 && sel_b > g_hdd_free);
+            gfx_rounded_rect(fx + 16, by, fw - 32, 30, 15, over ? COL_WHITE : COL_PATH_BG, COL_WHITE, 1);
+            char sb[24], sh[24], sr[24], line[160];
+            format_bytes_str(sel_b, sb, sizeof(sb));
+            format_bytes_str(g_hdd_free, sh, sizeof(sh));
+            if (sel_b > 0 && over) {
+                snprintf(line, sizeof(line), "PENUH! Dipilih %d (%s) > Sisa HDD0 (%s) - kurangi pilihan!", sel_cnt, sb, sh);
+            } else if (sel_b > 0 && g_hdd_free > 0) {
+                format_bytes_str(g_hdd_free - sel_b, sr, sizeof(sr));
+                snprintf(line, sizeof(line), "Dipilih: %d (%s)  |  Sisa HDD0 setelah isi: %s", sel_cnt, sb, sr);
+            } else if (sel_b > 0) {
+                snprintf(line, sizeof(line), "Dipilih: %d game (%s)", sel_cnt, sb);
+            } else {
+                snprintf(line, sizeof(line), "Dipilih: %d item  |  Sisa HDD0 saat ini: %s", sel_cnt, sh);
+            }
+            gfx_text_ttf(fx + 32, by + 20, line, 14.0f, over ? COL_BLACK : COL_WHITE, 1);
         } else {
-            char cl[64];
-            snprintf(cl, sizeof(cl), "%d to %s", g_clip_count, g_clip_is_cut ? "move" : "copy");
-            gfx_text_ttf(fx + 32, by + 20, cl, 14.0f, COL_WHITE, 1);
-            gfx_text_right(fx + fw - 32, by + 20, "Tekan Segitiga -> Paste here", 14.0f, COL_LIGHT, 1);
+            gfx_rounded_rect(fx + 16, by, fw - 32, 30, 15, COL_PATH_BG, COL_CARD_BDR, 1);
+            if (g_toast[0] != '\0') {
+                gfx_text_ttf(fx + 32, by + 20, g_toast, 14.0f, COL_WHITE, 1);
+            } else {
+                char cl[64];
+                snprintf(cl, sizeof(cl), "%d to %s", g_clip_count, g_clip_is_cut ? "move" : "copy");
+                gfx_text_ttf(fx + 32, by + 20, cl, 14.0f, COL_WHITE, 1);
+                gfx_text_right(fx + fw - 32, by + 20, "Tekan Segitiga -> Paste here", 14.0f, COL_LIGHT, 1);
+            }
         }
     }
 
@@ -846,6 +904,25 @@ static void execute_copy_to_dir(const char *target_dir) {
         free(tasks);
         reload_files();
         return;
+    }
+
+    if (task_count > 0 && strncmp(target_dir, "/dev_hdd0", 9) == 0) {
+        uint64_t hfree = 0;
+        if (fs_get_disk_space("/dev_hdd0/", NULL, &hfree) == 0 && hfree > 0) {
+            uint64_t margin = 100ULL * 1024ULL * 1024ULL; /* sisakan 100 MB aman */
+            if (total_bytes + margin > hfree) {
+                char s_need[24], s_free[24];
+                format_bytes_str(total_bytes, s_need, sizeof(s_need));
+                format_bytes_str(hfree, s_free, sizeof(s_free));
+                snprintf(g_err_modal_msg, sizeof(g_err_modal_msg),
+                         "HDD0 tidak cukup! Butuh %s, sisa HDD0 hanya %s.", s_need, s_free);
+                g_focus = 5;
+                free(dctx);
+                free(tasks);
+                reload_files();
+                return;
+            }
+        }
     }
 
     if (task_count > 0) {

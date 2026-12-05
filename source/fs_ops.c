@@ -315,9 +315,15 @@ int fs_list_dir(const char *path, FileEntry *entries, int max_entries) {
         if (strcmp(dent.d_name, ".") == 0 || strcmp(dent.d_name, "..") == 0) continue;
         memset(&entries[count], 0, sizeof(FileEntry));
         strncpy(entries[count].name, dent.d_name, sizeof(entries[count].name) - 1);
-        char full[MAX_PATH_LEN];
-        join_path(path, dent.d_name, full, sizeof(full));
-        fs_stat_size(full, &entries[count].size, &entries[count].is_dir);
+        if (dent.d_type == 1) {
+            /* FS_TYPE_DIR: langsung tandai folder TANPA sysLv2FsStat (100x lebih cepat di USB FAT32!) */
+            entries[count].is_dir = 1;
+            entries[count].size   = 0;
+        } else {
+            char full[MAX_PATH_LEN];
+            join_path(path, dent.d_name, full, sizeof(full));
+            fs_stat_size(full, &entries[count].size, &entries[count].is_dir);
+        }
         count++;
     }
     sysLv2FsCloseDir(dfd);
@@ -1153,4 +1159,90 @@ int fs_scan_installed_games(const char *hdd_root, InstalledGame *games, int max_
     free(entries);
     if (count > 1) qsort(games, (size_t)count, sizeof(InstalledGame), cmp_installed_games);
     return count;
+}
+
+/* =========================================================================
+ * CEK RUANG DISK (HDD0 / USB FAT32 / USB NTFS) & PARSER TAG UKURAN FOLDER
+ * ========================================================================= */
+int fs_get_disk_space(const char *path, uint64_t *total_out, uint64_t *free_out) {
+    if (total_out) *total_out = 0;
+    if (free_out)  *free_out  = 0;
+    if (!path || !path[0]) return -1;
+
+#ifdef USE_NTFS
+    if (is_ntfs_path(path)) {
+        char root[64];
+        const char *p = (path[0] == '/') ? (path + 1) : path;
+        const char *col = strchr(p, ':');
+        if (col && (size_t)(col - p) < sizeof(root) - 3) {
+            size_t n = (size_t)(col - p);
+            memcpy(root, p, n);
+            root[n] = ':'; root[n + 1] = '/'; root[n + 2] = '\0';
+        } else {
+            snprintf(root, sizeof(root), "%.60s", p);
+        }
+        struct statvfs vfs;
+        memset(&vfs, 0, sizeof(vfs));
+        if (ps3ntfs_statvfs(root, &vfs) != 0) return -1;
+        uint64_t bsz = vfs.f_frsize ? (uint64_t)vfs.f_frsize : (uint64_t)vfs.f_bsize;
+        if (total_out) *total_out = bsz * (uint64_t)vfs.f_blocks;
+        if (free_out)  *free_out  = bsz * (uint64_t)vfs.f_bfree;
+        return 0;
+    }
+#endif
+
+#ifdef __lv2ppu__
+    /* Ambil root device: /dev_hdd0/ atau /dev_usb000/ */
+    char dev[32] = "/dev_hdd0/";
+    if (path[0] == '/') {
+        const char *sl = strchr(path + 1, '/');
+        size_t n = sl ? (size_t)(sl - path) : strlen(path);
+        if (n > 1 && n < sizeof(dev) - 2) {
+            memcpy(dev, path, n);
+            dev[n] = '/'; dev[n + 1] = '\0';
+        }
+    }
+    u32 bsize = 0;
+    u64 fblocks = 0;
+    lv2syscall3(840, (u64)dev, (u64)&bsize, (u64)&fblocks);
+    uint64_t fb = (uint64_t)bsize * (uint64_t)fblocks;
+    if (free_out) *free_out = fb;
+    return (bsize > 0) ? 0 : -1;
+#else
+    return 0;
+#endif
+}
+
+/* Baca estimasi ukuran dari nama folder master, misal "[3,53 GB]", "[6.18 GB]", "[1GB]", "[850 MB]" */
+uint64_t parse_size_from_name(const char *name) {
+    if (!name) return 0;
+    const char *p = name;
+    while (*p) {
+        if (*p == '[' || *p == '(') {
+            const char *q = p + 1;
+            while (*q == ' ') q++;
+            if (isdigit((unsigned char)*q)) {
+                double val = 0.0, frac = 0.0, div = 1.0;
+                int in_frac = 0;
+                while (*q && (isdigit((unsigned char)*q) || *q == '.' || *q == ',')) {
+                    if (*q == '.' || *q == ',') { in_frac = 1; }
+                    else if (!in_frac) { val = val * 10.0 + (*q - '0'); }
+                    else { div *= 10.0; frac += (*q - '0') / div; }
+                    q++;
+                }
+                while (*q == ' ') q++;
+                double total = val + frac;
+                if (total > 0.0) {
+                    if ((q[0] == 'G' || q[0] == 'g') && (q[1] == 'B' || q[1] == 'b' || q[1] == ']' || q[1] == ')' || q[1] == ' ')) {
+                        return (uint64_t)(total * 1024.0 * 1024.0 * 1024.0);
+                    }
+                    if ((q[0] == 'M' || q[0] == 'm') && (q[1] == 'B' || q[1] == 'b' || q[1] == ']' || q[1] == ')' || q[1] == ' ')) {
+                        return (uint64_t)(total * 1024.0 * 1024.0);
+                    }
+                }
+            }
+        }
+        p++;
+    }
+    return 0;
 }

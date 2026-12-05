@@ -54,8 +54,7 @@ pkg: $(BUILD)
 	@cp fonts/DejaVuSans.ttf pkg/USRDIR/fonts/DejaVuSans.ttf
 	@cp fonts/DejaVuSans-Bold.ttf pkg/USRDIR/fonts/DejaVuSans-Bold.ttf
 	@if [ -f games.conf ]; then cp games.conf pkg/USRDIR/games.conf; fi
-	@SFOXML=$$(ls $(PSL1GHT)/bin/sfo.xml $(PS3DEV)/bin/sfo.xml $(PSL1GHT)/sfo.xml 2>/dev/null | head -n 1); \
-	sfo.py --title "$(TITLE)" --appid "$(APPID)" -f "$$SFOXML" pkg/PARAM.SFO
+	@sfo.py --title "$(TITLE)" --appid "$(APPID)" -f sfo.xml pkg/PARAM.SFO
 	@pkg.py --contentid $(CONTENTID) pkg/ $(TARGET).pkg
 	@echo "BERHASIL! File siap instal: $(TARGET).pkg"
 
