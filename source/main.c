@@ -175,13 +175,34 @@ static void refresh_disk_space(void) {
     }
 }
 
+static uint64_t calc_folder_bytes(const char *path, int depth) {
+    if (depth > 6) return 0;
+    FileEntry *arr = (FileEntry *)calloc(512, sizeof(FileEntry));
+    if (!arr) return 0;
+    int n = fs_list_dir(path, arr, 512);
+    uint64_t total = 0;
+    size_t pl = strlen(path);
+    const char *sep = (pl > 0 && path[pl - 1] == '/') ? "" : "/";
+    for (int i = 0; i < n; i++) {
+        if (!arr[i].is_dir) {
+            total += arr[i].size;
+        } else {
+            char sub[MAX_PATH_LEN];
+            snprintf(sub, sizeof(sub), "%s%s%s", path, sep, arr[i].name);
+            total += calc_folder_bytes(sub, depth + 1);
+        }
+    }
+    free(arr);
+    return total;
+}
+
 static uint64_t calc_selected_bytes(void) {
     uint64_t tot = 0;
     for (int i = 0; i < g_entry_count; i++) {
         if (!g_entries[i].selected) continue;
-        if (!g_entries[i].is_dir) {
+        if (g_entries[i].size > 0) {
             tot += g_entries[i].size;
-        } else {
+        } else if (g_entries[i].is_dir) {
             tot += parse_size_from_name(g_entries[i].name);
         }
     }
@@ -312,7 +333,7 @@ static void draw_main_ui(void) {
     int right_edge = SCREEN_W - PAD_X;
     gfx_text_right(right_edge, PAD_Y + 25, clk, 26.0f, COL_WHITE, 1);
     gfx_rounded_rect(right_edge - 296, PAD_Y + 2, 198, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
-    gfx_text_center(right_edge - 197, PAD_Y + 21, "NASIVA STORAGE v5.5", 13.0f, COL_WHITE, 1);
+    gfx_text_center(right_edge - 197, PAD_Y + 21, "NASIVA STORAGE v5.6", 13.0f, COL_WHITE, 1);
 
     /* Baris 1 Header (realtime): CPU, RSX, FAN %, Play Time */
     uint32_t up_sec = (g_start_ms > 0) ? (uint32_t)((now_ms() - g_start_ms) / 1000ULL) : 0;
@@ -456,7 +477,7 @@ static void draw_main_ui(void) {
             } else {
                 const char *sub_lbl = g_entry_titles[idx][0] ? e->name : get_ext_label(e);
                 gfx_text_ttf(fx + 82, ry + 49, sub_lbl, 14.0f, is_cur ? COL_DARK_GRAY : COL_SILVER, 0);
-                if (!e->is_dir) {
+                if (!e->is_dir || e->size > 0) {
                     char sz[32]; format_bytes_str(e->size, sz, sizeof(sz));
                     gfx_text_right(fx + fw - (e->selected ? 74 : 38), ry + 36, sz, 17.0f,
                                    is_cur ? COL_BLACK : COL_LIGHT, 1);
@@ -490,14 +511,15 @@ static void draw_main_ui(void) {
             format_bytes_str(sel_b, sb, sizeof(sb));
             format_bytes_str(g_hdd_free, sh, sizeof(sh));
             if (sel_b > 0 && over) {
-                snprintf(line, sizeof(line), "PENUH! Dipilih %d (%s) > Sisa HDD0 (%s) - kurangi pilihan!", sel_cnt, sb, sh);
+                format_bytes_str(sel_b - g_hdd_free, sr, sizeof(sr));
+                snprintf(line, sizeof(line), "PENUH! Dipilih: %d (%s)  |  HDD0: %s  |  Kurang: %s", sel_cnt, sb, sh, sr);
             } else if (sel_b > 0 && g_hdd_free > 0) {
                 format_bytes_str(g_hdd_free - sel_b, sr, sizeof(sr));
-                snprintf(line, sizeof(line), "Dipilih: %d (%s)  |  Sisa HDD0 setelah isi: %s", sel_cnt, sb, sr);
+                snprintf(line, sizeof(line), "Dipilih: %d (%s)  |  HDD0 Saat ini: %s  |  Sisa nanti: %s", sel_cnt, sb, sh, sr);
             } else if (sel_b > 0) {
-                snprintf(line, sizeof(line), "Dipilih: %d game (%s)", sel_cnt, sb);
+                snprintf(line, sizeof(line), "Dipilih: %d (%s)  |  HDD0 Saat ini: %s", sel_cnt, sb, sh);
             } else {
-                snprintf(line, sizeof(line), "Dipilih: %d item  |  Sisa HDD0 saat ini: %s", sel_cnt, sh);
+                snprintf(line, sizeof(line), "Dipilih: %d item  |  HDD0 Saat ini: %s", sel_cnt, sh);
             }
             gfx_text_ttf(fx + 32, by + 20, line, 14.0f, over ? COL_BLACK : COL_WHITE, 1);
         } else {
@@ -810,10 +832,12 @@ static void render_copy_modal(const CopyProgress *prog, void *userdata) {
 static int check_pad_cancel(void *userdata) {
     (void)userdata;
     padInfo pi; padData pd;
+    memset(&pi, 0, sizeof(pi));
+    memset(&pd, 0, sizeof(pd));
     ioPadGetInfo(&pi);
     if (pi.status[0]) {
         ioPadGetData(0, &pd);
-        if (pd.BTN_CIRCLE) return 1;
+        if (pd.len > 0 && pd.BTN_CIRCLE) return 1;
     }
     return !g_running;
 }
@@ -1582,7 +1606,20 @@ int main(int argc, char *argv[]) {
                 }
                 if (p & (1 << 4)) {
                     if (g_entry_count > 0) {
-                        g_entries[g_entry_cur].selected ^= 1;
+                        FileEntry *fe = &g_entries[g_entry_cur];
+                        fe->selected ^= 1;
+                        if (fe->selected && fe->is_dir && fe->size == 0 && !g_games_mode && !g_saves_mode) {
+                            uint64_t tagged = parse_size_from_name(fe->name);
+                            if (tagged > 0) {
+                                fe->size = tagged;
+                            } else {
+                                char fpath[MAX_PATH_LEN];
+                                size_t pl = strlen(g_cur_path);
+                                snprintf(fpath, sizeof(fpath), (pl > 0 && g_cur_path[pl - 1] == '/') ? "%s%s" : "%s/%s",
+                                         g_cur_path, fe->name);
+                                fe->size = calc_folder_bytes(fpath, 0);
+                            }
+                        }
                         if (g_entry_cur + 1 < g_entry_count) g_entry_cur++;
                         if (g_entry_cur >= g_entry_scroll + VISIBLE_ROWS) g_entry_scroll = g_entry_cur - VISIBLE_ROWS + 1;
                     }

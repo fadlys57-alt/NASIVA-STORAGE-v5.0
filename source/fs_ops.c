@@ -827,7 +827,6 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
 
             ssize_t nread = 0;
             for (;;) {
-                if (check_cancel && check_cancel(userdata)) { prog.cancelled = 1; result = 1; break; }
 
 #ifdef __lv2ppu__
                 if (use_async) {
@@ -868,6 +867,7 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
                     } else {
                         prog.eta_seconds = 0;
                     }
+                    if (check_cancel && check_cancel(userdata)) { prog.cancelled = 1; result = 1; break; }
                     if (on_progress) on_progress(&prog, userdata);
                     last_ui_time = now;
                 }
