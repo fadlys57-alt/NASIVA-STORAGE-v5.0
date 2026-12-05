@@ -18,7 +18,7 @@ TITLE       := NASIVA STORAGE
 APPID       := NASIVA001
 CONTENTID   := UP0001-$(APPID)_00-0000000000000000
 
-CFLAGS      := -g -O2 -Wall -Wno-format-truncation -DUSE_NTFS -DUSE_STB_TRUETYPE -DUSE_STB_IMAGE -mcpu=cell $(MACHDEP) $(INCLUDE)
+CFLAGS      := -g -O2 -Wall -Wno-format-truncation -Wno-address -Wno-unused-function -DUSE_NTFS -DUSE_STB_TRUETYPE -DUSE_STB_IMAGE -mcpu=cell $(MACHDEP) $(INCLUDE)
 CXXFLAGS    := $(CFLAGS)
 LDFLAGS     := $(MACHDEP) -L$(PSL1GHT)/ppu/lib -Wl,-Map,$(notdir $@).map
 
@@ -53,6 +53,7 @@ pkg: $(BUILD)
 	@cp PIC1.PNG pkg/PIC1.PNG
 	@cp fonts/DejaVuSans.ttf pkg/USRDIR/fonts/DejaVuSans.ttf
 	@cp fonts/DejaVuSans-Bold.ttf pkg/USRDIR/fonts/DejaVuSans-Bold.ttf
+	@if [ -f games.conf ]; then cp games.conf pkg/USRDIR/games.conf; fi
 	@SFOXML=$$(ls $(PSL1GHT)/bin/sfo.xml $(PS3DEV)/bin/sfo.xml $(PSL1GHT)/sfo.xml 2>/dev/null | head -n 1); \
 	sfo.py --title "$(TITLE)" --appid "$(APPID)" -f "$$SFOXML" pkg/PARAM.SFO
 	@pkg.py --contentid $(CONTENTID) pkg/ $(TARGET).pkg
