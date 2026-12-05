@@ -1,0 +1,40 @@
+name: Build NASIVA STORAGE v5.0 (.PKG)
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build-pkg:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Install PS3 Toolchain, NTFS, TrueType & Cover Art Engine
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential curl python2
+          sudo mkdir -p /ps3dev
+          curl -sL https://github.com/bucanero/ps3toolchain/releases/download/ubuntu-latest-fad3b5fb/ps3dev-ubuntu-latest-2020-08-31.tar.gz | sudo tar xz -C /
+          mkdir -p lib include
+          curl -sL https://github.com/aldostools/IRISMAN/raw/master/lib/libntfs_ext.a -o lib/libntfs_ext.a
+          curl -sL https://github.com/Estwald/libntfs_ext/raw/master/include/ntfs.h -o include/ntfs.h
+          curl -sL https://raw.githubusercontent.com/nothings/stb/master/stb_truetype.h -o include/stb_truetype.h
+          curl -sL https://raw.githubusercontent.com/nothings/stb/master/stb_image.h -o include/stb_image.h
+
+      - name: Compile NASIVA_STORAGE.pkg (v4.2)
+        env:
+          PS3DEV: /ps3dev
+          PSL1GHT: /ps3dev
+        run: |
+          export PATH="${PS3DEV}/bin:${PS3DEV}/ppu/bin:${PS3DEV}/spu/bin:${PATH}"
+          make clean pkg
+          ls -lh NASIVA_STORAGE.pkg
+
+      - name: Upload NASIVA_STORAGE.pkg Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NASIVA_STORAGE_v4_2_PKG
+          path: NASIVA_STORAGE.pkg
+          if-no-files-found: error
