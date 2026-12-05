@@ -1,0 +1,931 @@
+#include "gfx.h"
+#include "fs_ops.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <time.h>
+#include <sys/time.h>
+#include <unistd.h>
+#include <io/pad.h>
+#include <sysutil/sysutil.h>
+
+#define MAX_DEVICES   12
+#define MAX_TASKS     4096
+#define MAX_CLIPBOARD 256
+#define VISIBLE_ROWS  7
+
+#define PAD_X         54
+#define PAD_Y         22
+
+typedef struct {
+    char label[48];
+    char tag[16];
+    char path[MAX_PATH_LEN];
+    int  icon;
+} DeviceItem;
+
+static volatile int g_running = 1;
+static volatile int g_xmb_open = 0;
+
+static DeviceItem g_devices[MAX_DEVICES];
+static int        g_dev_count = 0;
+static int        g_dev_cur   = 0;
+static uint32_t   g_usb_mask  = 0;
+
+static char      g_cur_path[MAX_PATH_LEN] = "/dev_hdd0";
+static FileEntry g_entries[MAX_ENTRIES];
+static int       g_entry_count = 0;
+static int       g_entry_cur   = 0;
+static int       g_entry_scroll = 0;
+
+/* Fokus UI: 0=Files, 1=Devices, 2=Options, 3=Confirm PKG Install, 4=Ready to Install XMB, 5=Error Popup */
+static int       g_focus = 0;
+static int       g_menu_cur = 0;
+static int       g_modal_btn = 0; /* 0=Left/Primary, 1=Right/Cancel */
+
+static char      g_clip_paths[MAX_CLIPBOARD][MAX_PATH_LEN];
+static char      g_clip_names[MAX_CLIPBOARD][256];
+static int       g_clip_count = 0;
+static int       g_clip_is_cut = 0;
+
+/* Antrean PKG untuk Confirm & Auto-Install Multi-Part */
+static char      g_pkg_paths[64][MAX_PATH_LEN];
+static char      g_pkg_names[64][256];
+static uint64_t  g_pkg_total_sz = 0;
+static int       g_pkg_count = 0;
+
+static char      g_toast[160] = "";
+static char      g_err_modal_msg[256] = "";
+static CopySummary g_copy_summary;
+static char      g_info_modal_title[64] = "";
+static char      g_info_modal_msg[160] = "";
+
+static const char *MENU_ITEMS[] = {
+    "Copy to PS3ISO (HDD0)",
+    "Install PKG (Satuan)",
+    "Install PKG (Multi / Parts)",
+    "Copy",
+    "Cut (Move)",
+    "Paste here",
+    "New folder",
+    "Delete",
+    "Select all",
+    "Refresh devices",
+    "Eject USB External"
+};
+#define MENU_COUNT 11
+
+static void sysutil_cb(u64 status, u64 param, void *userdata) {
+    (void)param; (void)userdata;
+    if (status == SYSUTIL_EXIT_GAME) g_running = 0;
+    else if (status == SYSUTIL_DRAW_BEGIN) g_xmb_open = 1;
+    else if (status == SYSUTIL_DRAW_END)   g_xmb_open = 0;
+}
+
+static uint64_t now_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)(tv.tv_usec / 1000);
+}
+
+static uint32_t probe_usb_mask(void) {
+    uint32_t m = 0;
+    for (int u = 0; u < 4; u++) {
+        char pth[32]; snprintf(pth, sizeof(pth), "/dev_usb00%d", u);
+        if (fs_path_exists(pth)) m |= (1U << u);
+    }
+    return m;
+}
+
+static int has_ext(const char *name, const char *ext) {
+    size_t nl = strlen(name), el = strlen(ext);
+    return (nl >= el && strcasecmp(name + nl - el, ext) == 0);
+}
+
+static const char *get_ext_label(const FileEntry *e) {
+    if (e->is_dir) return "Folder";
+    const char *dot = strrchr(e->name, '.');
+    return (dot && dot[1]) ? (dot + 1) : "file";
+}
+
+static int get_file_icon(const FileEntry *e, char *badge_out) {
+    badge_out[0] = '\0';
+    if (e->is_dir) return ICON_FOLDER;
+    if (has_ext(e->name, ".iso") || has_ext(e->name, ".bin")) return ICON_ISO;
+    if (has_ext(e->name, ".pkg")) return ICON_PKG;
+    const char *dot = strrchr(e->name, '.');
+    if (dot && dot[1] >= '0' && dot[1] <= '9' && dot[2] == '\0') {
+        badge_out[0] = dot[1]; badge_out[1] = '\0';
+        return ICON_SPLIT;
+    }
+    return ICON_FILE;
+}
+
+static void reload_files(void) {
+    gfx_clear_cover_cache();
+    g_entry_count = fs_list_dir(g_cur_path, g_entries, MAX_ENTRIES);
+    if (g_entry_cur >= g_entry_count) g_entry_cur = g_entry_count > 0 ? g_entry_count - 1 : 0;
+    if (g_entry_cur < 0) g_entry_cur = 0;
+    if (g_entry_scroll > g_entry_cur) g_entry_scroll = g_entry_cur;
+    if (g_entry_count <= VISIBLE_ROWS) g_entry_scroll = 0;
+}
+
+static void add_device(const char *label, const char *tag, const char *path, int icon) {
+    if (g_dev_count >= MAX_DEVICES) return;
+    DeviceItem *d = &g_devices[g_dev_count++];
+    snprintf(d->label, sizeof(d->label), "%s", label);
+    snprintf(d->tag, sizeof(d->tag), "%s", tag);
+    snprintf(d->path, sizeof(d->path), "%s", path);
+    d->icon = icon;
+}
+
+static void rebuild_devices(int rescan_ntfs) {
+    if (rescan_ntfs) fs_ntfs_mount_all();
+    g_dev_count = 0;
+    g_usb_mask = probe_usb_mask();
+
+    int nc = fs_get_ntfs_count();
+    for (int i = 0; i < nc; i++) {
+        const char *nm = fs_get_ntfs_name(i);
+        if (!nm) continue;
+        char lbl[48], pth[64];
+        snprintf(lbl, sizeof(lbl), "USB %s", nm);
+        snprintf(pth, sizeof(pth), "%s:/", nm);
+        add_device(lbl, "NTFS", pth, ICON_USB);
+    }
+
+    for (int u = 0; u < 4; u++) {
+        if (g_usb_mask & (1U << u)) {
+            char pth[32], lbl[32];
+            snprintf(pth, sizeof(pth), "/dev_usb00%d", u);
+            snprintf(lbl, sizeof(lbl), "USB fat%d", u);
+            add_device(lbl, "FAT32", pth, ICON_USB);
+        }
+    }
+
+    add_device("HDD",      "PS3", "/dev_hdd0",          ICON_HDD);
+    add_device("PS3ISO",   "ISO", "/dev_hdd0/PS3ISO",   ICON_DISC);
+    add_device("packages", "PS3", "/dev_hdd0/packages", ICON_PKG);
+
+    if (g_dev_cur >= g_dev_count) g_dev_cur = 0;
+}
+
+static int count_selected_entries(void) {
+    int c = 0;
+    for (int i = 0; i < g_entry_count; i++) if (g_entries[i].selected) c++;
+    return c;
+}
+
+static void draw_main_ui(void) {
+    gfx_draw_bg();
+
+    /* --- TOP HEADER --- */
+    gfx_rounded_rect(PAD_X, PAD_Y, 48, 48, 12, COL_WHITE, 0, 0);
+    gfx_draw_icon(PAD_X + 9, PAD_Y + 9, 30, ICON_FOLDER, NULL, 1);
+
+    gfx_text_ttf(PAD_X + 62, PAD_Y + 26, "NASIVA STORAGE", 28.0f, COL_WHITE, 1);
+    gfx_text_ttf(PAD_X + 64, PAD_Y + 46, "nasivabekasi.com  |  2026", 15.0f, COL_SILVER, 0);
+
+    time_t now = time(NULL);
+    struct tm *tmv = localtime(&now);
+    char clk[16];
+    if (tmv) snprintf(clk, sizeof(clk), "%02d:%02d", tmv->tm_hour, tmv->tm_min);
+    else     snprintf(clk, sizeof(clk), "--:--");
+
+    int right_edge = SCREEN_W - PAD_X;
+    gfx_text_right(right_edge, PAD_Y + 25, clk, 26.0f, COL_WHITE, 1);
+    gfx_rounded_rect(right_edge - 296, PAD_Y + 2, 198, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
+    gfx_text_center(right_edge - 197, PAD_Y + 21, "NASIVA STORAGE v5.0", 13.0f, COL_WHITE, 1);
+
+    char sub_r[64];
+    snprintf(sub_r, sizeof(sub_r), "NTFS: %d drive  |  SELECT: Scan USB", fs_get_ntfs_count());
+    gfx_text_right(right_edge, PAD_Y + 46, sub_r, 14.0f, COL_SILVER, 0);
+
+    /* --- LEFT SIDEBAR (DEVICES) --- */
+    int sx = PAD_X, sy = 88, sw = 286, sh = 556;
+    gfx_rounded_rect(sx, sy, sw, sh, 16, COL_CARD_BG, g_focus == 1 ? COL_WHITE : COL_CARD_BDR, 2);
+    gfx_text_ttf(sx + 18, sy + 32, "DEVICES", 17.0f, COL_SILVER, 1);
+
+    for (int i = 0; i < g_dev_count && i < 8; i++) {
+        int dy = sy + 48 + i * 52;
+        int is_cur = (i == g_dev_cur);
+        int inv = (is_cur && g_focus == 1);
+
+        if (inv)         gfx_rounded_rect(sx + 12, dy, sw - 24, 44, 12, COL_WHITE, 0, 0);
+        else if (is_cur) gfx_rounded_rect(sx + 12, dy, sw - 24, 44, 12, COL_ROW_SEL, COL_SILVER, 1);
+
+        gfx_draw_icon(sx + 24, dy + 10, 22, g_devices[i].icon, NULL, inv);
+        gfx_text_ttf(sx + 54, dy + 28, g_devices[i].label, 17.0f, inv ? COL_BLACK : COL_WHITE, is_cur ? 1 : 0);
+        gfx_tag_pill(sx + sw - 74, dy + 10, 52, 24,
+                     inv ? COL_BLACK : COL_DARK_GRAY,
+                     inv ? COL_WHITE : COL_LIGHT,
+                     g_devices[i].tag);
+    }
+
+    gfx_rounded_rect(sx + 12, sy + sh - 56, sw - 24, 42, 12, COL_PATH_BG, COL_CARD_BDR, 1);
+    gfx_text_center(sx + sw / 2, sy + sh - 30, "SELECT: Refresh USB/NTFS", 13.0f, COL_LIGHT, 1);
+
+    /* --- RIGHT MAIN PANEL (FILES) --- */
+    int fx = sx + sw + 16, fy = 88, fw = right_edge - fx, fh = 556;
+    gfx_rounded_rect(fx, fy, fw, fh, 16, COL_CARD_BG, g_focus == 0 ? COL_WHITE : COL_CARD_BDR, 2);
+
+    gfx_rounded_rect(fx + 16, fy + 14, fw - 156, 36, 18, COL_PATH_BG, COL_CARD_BDR, 1);
+    char disp_path[80];
+    snprintf(disp_path, sizeof(disp_path), "%.58s", g_cur_path);
+    gfx_text_ttf(fx + 32, fy + 38, disp_path, 16.0f, COL_WHITE, 1);
+
+    int sel_cnt = count_selected_entries();
+    char cnt_txt[48];
+    if (sel_cnt > 0) snprintf(cnt_txt, sizeof(cnt_txt), "%d selected", sel_cnt);
+    else             snprintf(cnt_txt, sizeof(cnt_txt), "%d items", g_entry_count);
+    gfx_text_right(fx + fw - 18, fy + 38, cnt_txt, 16.0f, COL_WHITE, 1);
+
+    int list_y = fy + 62;
+    int row_h  = 60;
+
+    if (g_entry_count == 0) {
+        gfx_text_center(fx + fw / 2, list_y + 120, "Folder kosong / tekan SELECT untuk scan USB", 19.0f, COL_SILVER, 0);
+    } else {
+        for (int i = 0; i < VISIBLE_ROWS; i++) {
+            int idx = g_entry_scroll + i;
+            if (idx >= g_entry_count) break;
+            const FileEntry *e = &g_entries[idx];
+            int ry = list_y + i * (row_h + 4);
+            int is_cur = (g_focus == 0 && idx == g_entry_cur);
+
+            if (is_cur) {
+                gfx_rounded_rect(fx + 16, ry, fw - 40, row_h, 12, COL_WHITE, 0, 0);
+            } else {
+                gfx_rounded_rect(fx + 16, ry, fw - 40, row_h, 12,
+                                 e->selected ? COL_ROW_SEL : ((i % 2 == 0) ? COL_ROW_BG : COL_ROW_ALT),
+                                 e->selected ? COL_SILVER : COL_DARK_GRAY, 1);
+            }
+
+            char bch[4];
+            int ic = get_file_icon(e, bch);
+            const uint32_t *cov = (ic == ICON_ISO) ? gfx_get_iso_cover(g_cur_path, e->name) : NULL;
+            if (cov) gfx_blit_rgba(fx + 28, ry + 9, 42, 42, cov);
+            else     gfx_draw_icon(fx + 30, ry + 11, 38, ic, bch[0] ? bch : NULL, is_cur);
+
+            char nm[64];
+            snprintf(nm, sizeof(nm), "%.42s", e->name);
+            gfx_text_ttf(fx + 82, ry + 29, nm, 19.0f, is_cur ? COL_BLACK : COL_WHITE, 1);
+            gfx_text_ttf(fx + 82, ry + 49, get_ext_label(e), 14.0f, is_cur ? COL_DARK_GRAY : COL_SILVER, 0);
+
+            if (!e->is_dir) {
+                char sz[32]; format_bytes_str(e->size, sz, sizeof(sz));
+                gfx_text_right(fx + fw - (e->selected ? 74 : 38), ry + 36, sz, 17.0f,
+                               is_cur ? COL_BLACK : COL_LIGHT, 1);
+            }
+
+            if (e->selected) {
+                gfx_circle(fx + fw - 46, ry + 30, 13, is_cur ? COL_BLACK : COL_WHITE);
+                gfx_text_center(fx + fw - 46, ry + 35, "v", 15.0f, is_cur ? COL_WHITE : COL_BLACK, 1);
+            }
+        }
+
+        if (g_entry_count > VISIBLE_ROWS) {
+            int sb_x = fx + fw - 14, sb_y = list_y, sb_h = VISIBLE_ROWS * (row_h + 4) - 8;
+            gfx_rounded_rect(sb_x, sb_y, 6, sb_h, 3, COL_PATH_BG, 0, 0);
+            int th = (sb_h * VISIBLE_ROWS) / g_entry_count;
+            if (th < 32) th = 32;
+            int ms = g_entry_count - VISIBLE_ROWS;
+            int ty = sb_y + ((sb_h - th) * g_entry_scroll) / (ms > 0 ? ms : 1);
+            gfx_rounded_rect(sb_x, ty, 6, th, 3, COL_WHITE, 0, 0);
+        }
+    }
+
+    if (g_clip_count > 0 || g_toast[0] != '\0') {
+        int by = fy + fh - 42;
+        gfx_rounded_rect(fx + 16, by, fw - 32, 30, 15, COL_PATH_BG, COL_CARD_BDR, 1);
+        if (g_toast[0] != '\0') {
+            gfx_text_ttf(fx + 32, by + 20, g_toast, 14.0f, COL_WHITE, 1);
+        } else {
+            char cl[64];
+            snprintf(cl, sizeof(cl), "%d to %s", g_clip_count, g_clip_is_cut ? "move" : "copy");
+            gfx_text_ttf(fx + 32, by + 20, cl, 14.0f, COL_WHITE, 1);
+            gfx_text_right(fx + fw - 32, by + 20, "Tekan Segitiga -> Paste here", 14.0f, COL_LIGHT, 1);
+        }
+    }
+
+    /* --- POPUP OPTIONS MENU --- */
+    if (g_focus == 2) {
+        int mx = right_edge - 396, my = 82, mw = 380, mh = 28 + MENU_COUNT * 40;
+        gfx_rounded_rect(mx, my, mw, mh, 18, 0xF5101014, COL_WHITE, 2);
+        for (int i = 0; i < MENU_COUNT; i++) {
+            int iy = my + 14 + i * 40;
+            if (i == g_menu_cur) {
+                gfx_rounded_rect(mx + 14, iy, mw - 28, 34, 10, COL_WHITE, 0, 0);
+                gfx_text_ttf(mx + 28, iy + 23, MENU_ITEMS[i], 16.0f, COL_BLACK, 1);
+            } else {
+                uint32_t col = (i == 5 && g_clip_count == 0) ? COL_GRAY : COL_WHITE;
+                gfx_text_ttf(mx + 28, iy + 23, MENU_ITEMS[i], 16.0f, col, 1);
+            }
+        }
+    }
+
+    /* --- MODAL 3: CONFIRM INSTALL PACKAGE(S) --- */
+    if (g_focus == 3) {
+        gfx_blend_rect(0, 0, SCREEN_W, SCREEN_H, COL_BLACK, 170);
+        int ox = 310, oy = 190, ow = 660, oh = 310;
+        gfx_rounded_rect(ox, oy, ow, oh, 20, 0xFF0E0E12, COL_WHITE, 2);
+        gfx_text_center(ox + ow / 2, oy + 54, g_pkg_count > 1 ? "Install Multi-Part Packages?" : "Install this package?", 26.0f, COL_WHITE, 1);
+
+        char fn[64];
+        snprintf(fn, sizeof(fn), "%.48s", g_pkg_names[0]);
+        gfx_text_center(ox + ow / 2, oy + 104, fn, 19.0f, COL_WHITE, 1);
+
+        char sz[32], info[128];
+        format_bytes_str(g_pkg_total_sz, sz, sizeof(sz));
+        if (g_pkg_count > 1) snprintf(info, sizeof(info), "Auto-Queue %d PKG parts  |  Total: %s", g_pkg_count, sz);
+        else                 snprintf(info, sizeof(info), "Auto-install on XMB  |  Total: %s", sz);
+        gfx_text_center(ox + ow / 2, oy + 142, info, 16.0f, COL_SILVER, 0);
+
+        /* Tombol Install / Cancel */
+        gfx_rounded_rect(ox + 90,  oy + 210, 220, 50, 14, g_modal_btn == 0 ? COL_WHITE : COL_DARK_GRAY, COL_WHITE, 1);
+        gfx_text_center(ox + 200, oy + 242, "Install", 19.0f, g_modal_btn == 0 ? COL_BLACK : COL_WHITE, 1);
+
+        gfx_rounded_rect(ox + 350, oy + 210, 220, 50, 14, g_modal_btn == 1 ? COL_WHITE : COL_DARK_GRAY, COL_WHITE, 1);
+        gfx_text_center(ox + 460, oy + 242, "Cancel", 19.0f, g_modal_btn == 1 ? COL_BLACK : COL_WHITE, 1);
+    }
+
+    /* --- MODAL 4: READY TO INSTALL (EXIT TO XMB / STAY HERE) --- */
+    if (g_focus == 4) {
+        gfx_blend_rect(0, 0, SCREEN_W, SCREEN_H, COL_BLACK, 170);
+        int ox = 310, oy = 190, ow = 660, oh = 310;
+        gfx_rounded_rect(ox, oy, ow, oh, 20, 0xFF0E0E12, COL_WHITE, 2);
+        gfx_circle(ox + ow / 2, oy + 58, 26, COL_WHITE);
+        gfx_text_center(ox + ow / 2, oy + 68, "v", 28.0f, COL_BLACK, 1);
+
+        gfx_text_center(ox + ow / 2, oy + 118, "Ready to install", 28.0f, COL_WHITE, 1);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%d PKG siap di XMB. Keluar ke XMB untuk instal otomatis.", g_pkg_count);
+        gfx_text_center(ox + ow / 2, oy + 154, msg, 16.0f, COL_SILVER, 0);
+        gfx_text_center(ox + ow / 2, oy + 178, "(Jika belum muncul, buka Package Manager atau restart PS3)", 14.0f, COL_GRAY, 0);
+
+        gfx_rounded_rect(ox + 90,  oy + 218, 220, 50, 14, g_modal_btn == 0 ? COL_WHITE : COL_DARK_GRAY, COL_WHITE, 1);
+        gfx_text_center(ox + 200, oy + 250, "Exit to XMB", 19.0f, g_modal_btn == 0 ? COL_BLACK : COL_WHITE, 1);
+
+        gfx_rounded_rect(ox + 350, oy + 218, 220, 50, 14, g_modal_btn == 1 ? COL_WHITE : COL_DARK_GRAY, COL_WHITE, 1);
+        gfx_text_center(ox + 460, oy + 250, "Stay here", 19.0f, g_modal_btn == 1 ? COL_BLACK : COL_WHITE, 1);
+    }
+
+    /* --- MODAL 5: ERROR POPUP --- */
+    if (g_focus == 5) {
+        gfx_blend_rect(0, 0, SCREEN_W, SCREEN_H, COL_BLACK, 175);
+        int ox = 290, oy = 220, ow = 700, oh = 240;
+        gfx_rounded_rect(ox, oy, ow, oh, 20, 0xFF0E0E12, COL_WHITE, 2);
+        gfx_text_center(ox + ow / 2, oy + 54, "Gagal Memproses", 26.0f, COL_WHITE, 1);
+        gfx_text_center(ox + ow / 2, oy + 112, g_err_modal_msg, 17.0f, COL_SILVER, 0);
+        gfx_rounded_rect(ox + 240, oy + 160, 220, 46, 14, COL_WHITE, 0, 0);
+        gfx_text_center(ox + 350, oy + 190, "OK (X / O)", 18.0f, COL_BLACK, 1);
+    }
+
+    /* --- MODAL 6: RINGKASAN HASIL COPY (Game, Ukuran, Durasi per Game!) --- */
+    if (g_focus == 6) {
+        gfx_blend_rect(0, 0, SCREEN_W, SCREEN_H, COL_BLACK, 180);
+        int ox = 180, oy = 110, ow = 920, oh = 490;
+        gfx_rounded_rect(ox, oy, ow, oh, 20, 0xFF0E0E12, COL_WHITE, 2);
+
+        gfx_text_center(ox + ow / 2, oy + 48, "Copy Selesai!", 28.0f, COL_WHITE, 1);
+
+        char tot_sz[32], tot_dur[32], sub_sum[160];
+        format_bytes_str(g_copy_summary.total_bytes, tot_sz, sizeof(tot_sz));
+        format_duration_str(g_copy_summary.total_sec, tot_dur, sizeof(tot_dur));
+        snprintf(sub_sum, sizeof(sub_sum), "%d game  |  Total: %s  |  Waktu: %s  |  Rata-rata: %.1f MB/s",
+                 g_copy_summary.count, tot_sz, tot_dur, g_copy_summary.avg_mbps);
+        gfx_text_center(ox + ow / 2, oy + 80, sub_sum, 16.0f, COL_SILVER, 1);
+
+        /* Header tabel */
+        gfx_rounded_rect(ox + 28, oy + 100, ow - 56, 32, 8, COL_DARK_GRAY, 0, 0);
+        gfx_text_ttf(ox + 44, oy + 122, "Nama Game", 15.0f, COL_WHITE, 1);
+        gfx_text_right(ox + ow - 170, oy + 122, "Ukuran", 15.0f, COL_WHITE, 1);
+        gfx_text_right(ox + ow - 44,  oy + 122, "Waktu",  15.0f, COL_WHITE, 1);
+
+        int max_show = g_copy_summary.count < 7 ? g_copy_summary.count : 7;
+        for (int i = 0; i < max_show; i++) {
+            const CopySummaryItem *si = &g_copy_summary.items[i];
+            int ry = oy + 140 + i * 38;
+            gfx_rounded_rect(ox + 28, ry, ow - 56, 34, 8, (i % 2 == 0) ? COL_ROW_BG : COL_ROW_ALT, 0, 0);
+
+            char nm[64], ssz[32], sdur[32];
+            if (si->merged_parts >= 2) snprintf(nm, sizeof(nm), "%.42s [Merge %dp]", si->name, si->merged_parts);
+            else                       snprintf(nm, sizeof(nm), "%.48s", si->name);
+            format_bytes_str(si->size_bytes, ssz, sizeof(ssz));
+            format_duration_str(si->elapsed_sec, sdur, sizeof(sdur));
+
+            gfx_text_ttf(ox + 44, ry + 23, nm, 15.0f, COL_WHITE, 1);
+            gfx_text_right(ox + ow - 170, ry + 23, ssz, 15.0f, COL_LIGHT, 1);
+            gfx_text_right(ox + ow - 44,  ry + 23, sdur, 15.0f, COL_SILVER, 1);
+        }
+
+        if (g_copy_summary.count > 7) {
+            char more[64];
+            snprintf(more, sizeof(more), "... dan %d file lainnya", g_copy_summary.count - 7);
+            gfx_text_center(ox + ow / 2, oy + 418, more, 14.0f, COL_SILVER, 0);
+        }
+
+        gfx_rounded_rect(ox + ow / 2 - 110, oy + oh - 62, 220, 44, 12, COL_WHITE, 0, 0);
+        gfx_text_center(ox + ow / 2, oy + oh - 34, "Tutup (X / O)", 17.0f, COL_BLACK, 1);
+    }
+
+    /* --- MODAL 7: INFO EJECT USB AMAN --- */
+    if (g_focus == 7) {
+        gfx_blend_rect(0, 0, SCREEN_W, SCREEN_H, COL_BLACK, 175);
+        int ox = 290, oy = 210, ow = 700, oh = 260;
+        gfx_rounded_rect(ox, oy, ow, oh, 20, 0xFF0E0E12, COL_WHITE, 2);
+        gfx_circle(ox + ow / 2, oy + 54, 24, COL_WHITE);
+        gfx_text_center(ox + ow / 2, oy + 63, "v", 24.0f, COL_BLACK, 1);
+        gfx_text_center(ox + ow / 2, oy + 110, g_info_modal_title, 24.0f, COL_WHITE, 1);
+        gfx_text_center(ox + ow / 2, oy + 148, g_info_modal_msg, 16.0f, COL_SILVER, 0);
+        gfx_rounded_rect(ox + 240, oy + 184, 220, 46, 12, COL_WHITE, 0, 0);
+        gfx_text_center(ox + 350, oy + 213, "OK (X / O)", 18.0f, COL_BLACK, 1);
+    }
+
+    /* --- BOTTOM LEGEND --- */
+    int ly = 666;
+    const char *x_lbl = (g_entry_count > 0 && has_ext(g_entries[g_entry_cur].name, ".pkg")) ? "Instal" : "Buka";
+    gfx_ps_btn(PAD_X + 12,  ly + 6, 11, PS_BTN_CROSS,    COL_WHITE,     COL_BLACK); gfx_text_ttf(PAD_X + 28,  ly + 11, x_lbl,     14.0f, COL_LIGHT, 1);
+    gfx_ps_btn(PAD_X + 102, ly + 6, 11, PS_BTN_CIRCLE,   COL_DARK_GRAY, COL_WHITE); gfx_text_ttf(PAD_X + 118, ly + 11, "Kembali", 14.0f, COL_LIGHT, 1);
+    gfx_ps_btn(PAD_X + 206, ly + 6, 11, PS_BTN_SQUARE,   COL_DARK_GRAY, COL_WHITE); gfx_text_ttf(PAD_X + 222, ly + 11, "Tandai",  14.0f, COL_LIGHT, 1);
+    gfx_ps_btn(PAD_X + 298, ly + 6, 11, PS_BTN_TRIANGLE, COL_DARK_GRAY, COL_WHITE); gfx_text_ttf(PAD_X + 314, ly + 11, "Pilihan", 14.0f, COL_LIGHT, 1);
+    gfx_tag_pill(PAD_X + 398, ly - 5, 64, 22, COL_DARK_GRAY, COL_WHITE, "< / >");  gfx_text_ttf(PAD_X + 468, ly + 11, "Panel",       14.0f, COL_LIGHT, 1);
+    gfx_tag_pill(PAD_X + 534, ly - 5, 68, 22, COL_WHITE,     COL_BLACK, "SELECT"); gfx_text_ttf(PAD_X + 610, ly + 11, "Refresh USB", 14.0f, COL_WHITE, 1);
+    gfx_tag_pill(PAD_X + 732, ly - 5, 58, 22, COL_DARK_GRAY, COL_WHITE, "START");  gfx_text_ttf(PAD_X + 798, ly + 11, "Keluar",      14.0f, COL_LIGHT, 1);
+}
+
+static void show_busy_modal(const char *title, const char *subtitle, const char *detail, int pct) {
+    sysUtilCheckCallback();
+    draw_main_ui();
+    gfx_blend_rect(0, 0, SCREEN_W, SCREEN_H, COL_BLACK, 175);
+
+    int ox = 280, oy = 210, ow = 720, oh = 260;
+    gfx_rounded_rect(ox, oy, ow, oh, 20, 0xFF0E0E12, COL_WHITE, 2);
+    gfx_text_center(ox + ow / 2, oy + 54, title, 28.0f, COL_WHITE, 1);
+    gfx_text_center(ox + ow / 2, oy + 90, subtitle, 17.0f, COL_SILVER, 1);
+
+    char fn[64]; snprintf(fn, sizeof(fn), "%.52s", detail ? detail : "");
+    gfx_text_center(ox + ow / 2, oy + 128, fn, 19.0f, COL_WHITE, 1);
+
+    if (pct >= 0) gfx_progress_bar(ox + 60, oy + 158, ow - 120, 20, pct, COL_WHITE);
+    gfx_text_center(ox + ow / 2, oy + 224, "Mohon tunggu, jangan cabut hardisk atau matikan PS3...", 15.0f, COL_SILVER, 0);
+    gfx_flip();
+}
+
+static void on_delete_progress(int cur_idx, int total_items, const char *name, void *userdata) {
+    (void)userdata;
+    char sub[64];
+    int pct = (total_items > 0) ? (cur_idx * 100) / total_items : 50;
+    if (pct > 100) pct = 100;
+    snprintf(sub, sizeof(sub), "Menghapus item %d dari %d...", cur_idx, total_items > 0 ? total_items : cur_idx);
+    show_busy_modal("Deleting...", sub, name, pct);
+}
+
+static void render_copy_modal(const CopyProgress *prog, void *userdata) {
+    (void)userdata;
+    sysUtilCheckCallback();
+    draw_main_ui();
+    gfx_blend_rect(0, 0, SCREEN_W, SCREEN_H, COL_BLACK, 170);
+
+    int ox = 240, oy = 156, ow = 800, oh = 408;
+    gfx_rounded_rect(ox, oy, ow, oh, 22, 0xFF0E0E12, COL_WHITE, 2);
+
+    gfx_text_center(ox + ow / 2, oy + 54, g_clip_is_cut ? "Moving" : "Copying", 32.0f, COL_WHITE, 1);
+
+    char step_txt[64];
+    snprintf(step_txt, sizeof(step_txt), "%d of %d", prog->current_index, prog->total_files);
+    gfx_text_center(ox + ow / 2, oy + 84, step_txt, 18.0f, COL_SILVER, 1);
+
+    char fn[64]; snprintf(fn, sizeof(fn), "%.54s", prog->current_name);
+    gfx_text_center(ox + ow / 2, oy + 120, fn, 21.0f, COL_WHITE, 1);
+
+    int file_pct = calc_percent_u64(prog->current_file_copied, prog->current_file_size);
+    gfx_progress_bar(ox + 56, oy + 144, ow - 112, 22, file_pct, COL_WHITE);
+
+    char pct_big[16]; snprintf(pct_big, sizeof(pct_big), "%d%%", file_pct);
+    gfx_text_center(ox + ow / 2, oy + 206, pct_big, 36.0f, COL_WHITE, 1);
+
+    char s_fc[32], s_ft[32], eta[32], stats[160];
+    format_bytes_str(prog->current_file_copied, s_fc, sizeof(s_fc));
+    format_bytes_str(prog->current_file_size, s_ft, sizeof(s_ft));
+    format_eta_str(prog->eta_seconds, eta, sizeof(eta));
+    snprintf(stats, sizeof(stats), "%s / %s  |  %.1f MB/s  |  %s", s_fc, s_ft, prog->speed_mbps, eta);
+    gfx_text_center(ox + ow / 2, oy + 236, stats, 17.0f, COL_SILVER, 1);
+
+    int tot_pct = calc_percent_u64(prog->total_copied, prog->total_bytes);
+    char s_tc[32], s_tt[32], tot_line[128];
+    format_bytes_str(prog->total_copied, s_tc, sizeof(s_tc));
+    format_bytes_str(prog->total_bytes, s_tt, sizeof(s_tt));
+    snprintf(tot_line, sizeof(tot_line), "Total Queue: %d%%  (%s / %s)", tot_pct, s_tc, s_tt);
+    gfx_text_center(ox + ow / 2, oy + 280, tot_line, 16.0f, COL_LIGHT, 1);
+    gfx_progress_bar(ox + 120, oy + 294, ow - 240, 14, tot_pct, COL_SILVER);
+
+    gfx_circle(ox + ow / 2 - 44, oy + 356, 13, COL_WHITE);
+    gfx_text_center(ox + ow / 2 - 44, oy + 362, "O", 15.0f, COL_BLACK, 1);
+    gfx_text_ttf(ox + ow / 2 - 22, oy + 363, "Cancel", 19.0f, COL_WHITE, 1);
+
+    gfx_flip();
+}
+
+static int check_pad_cancel(void *userdata) {
+    (void)userdata;
+    padInfo pi; padData pd;
+    ioPadGetInfo(&pi);
+    if (pi.status[0]) {
+        ioPadGetData(0, &pd);
+        if (pd.BTN_CIRCLE) return 1;
+    }
+    return !g_running;
+}
+
+static void do_refresh_devices(void) {
+    show_busy_modal("Scanning Devices...", "Mendeteksi HDD Eksternal USB & NTFS", "Mohon tunggu sebentar...", -1);
+    rebuild_devices(1);
+    snprintf(g_toast, sizeof(g_toast), "Devices diperbarui! Terdeteksi %d drive NTFS.", fs_get_ntfs_count());
+    if (!fs_path_exists(g_cur_path) && g_dev_count > 0) {
+        strncpy(g_cur_path, g_devices[0].path, sizeof(g_cur_path) - 1);
+    }
+    reload_files();
+}
+
+static void queue_clipboard(int is_cut) {
+    g_clip_count = 0;
+    g_clip_is_cut = is_cut;
+    int any = (count_selected_entries() > 0);
+    for (int i = 0; i < g_entry_count && g_clip_count < MAX_CLIPBOARD; i++) {
+        if (any ? g_entries[i].selected : (i == g_entry_cur)) {
+            size_t pl = strlen(g_cur_path);
+            snprintf(g_clip_paths[g_clip_count], MAX_PATH_LEN,
+                     (pl > 0 && g_cur_path[pl - 1] == '/') ? "%s%s" : "%s/%s",
+                     g_cur_path, g_entries[i].name);
+            snprintf(g_clip_names[g_clip_count], 256, "%s", g_entries[i].name);
+            g_entries[i].selected = 0;
+            g_clip_count++;
+        }
+    }
+    snprintf(g_toast, sizeof(g_toast), "%d item siap di-%s. Pindah ke folder tujuan lalu Paste here.",
+             g_clip_count, is_cut ? "pindah" : "salin");
+}
+
+static void execute_copy_to_dir(const char *target_dir) {
+    if (g_clip_count == 0) return;
+    fs_mkdir_p(target_dir);
+
+    CopyTask *tasks = (CopyTask *)calloc(MAX_TASKS, sizeof(CopyTask));
+    if (!tasks) return;
+
+    show_busy_modal("Preparing Copy...", "Menghitung total ukuran file antrean", target_dir, -1);
+
+    int task_count = 0;
+    uint64_t total_bytes = 0;
+    size_t dl = strlen(target_dir);
+
+    for (int i = 0; i < g_clip_count; i++) {
+        /* Hindari duplikasi jika user menandai .iso.0 sekaligus .iso.1 */
+        if (is_split_iso_cont(g_clip_paths[i])) {
+            int skip = 0;
+            for (int k = 0; k < g_clip_count; k++) {
+                char b0[MAX_PATH_LEN];
+                if (is_split_iso_first(g_clip_paths[k], b0, sizeof(b0)) &&
+                    strncasecmp(g_clip_paths[i], b0, strlen(b0)) == 0) {
+                    skip = 1; break;
+                }
+            }
+            if (skip) continue;
+        }
+        char dst[MAX_PATH_LEN];
+        snprintf(dst, sizeof(dst), (dl > 0 && target_dir[dl - 1] == '/') ? "%s%s" : "%s/%s",
+                 target_dir, g_clip_names[i]);
+        fs_collect_copy_tasks(g_clip_paths[i], dst, tasks, &task_count, MAX_TASKS, &total_bytes);
+    }
+
+    if (task_count > 0) {
+        char err[256] = "";
+        int rc = fs_execute_copy_queue(tasks, task_count, total_bytes, render_copy_modal, check_pad_cancel, NULL, &g_copy_summary, err, sizeof(err));
+        if (rc == 0) {
+            if (g_clip_is_cut) {
+                int done = 0;
+                for (int i = 0; i < g_clip_count; i++) {
+                    fs_delete_recursive_cb(g_clip_paths[i], &done, g_clip_count, on_delete_progress, NULL);
+                }
+            }
+            char sz[32]; format_bytes_str(total_bytes, sz, sizeof(sz));
+            snprintf(g_toast, sizeof(g_toast), "Selesai! %d game (%s) disalin ke %s", task_count, sz, target_dir);
+            g_clip_count = 0;
+            g_focus = 6; /* Tampilkan modal ringkasan hasil copy (nama, ukuran, waktu per game!) */
+        } else if (rc == 1) {
+            snprintf(g_toast, sizeof(g_toast), "Proses dibatalkan oleh pengguna.");
+        } else {
+            snprintf(g_err_modal_msg, sizeof(g_err_modal_msg), "Kode %d: %s", rc, err[0] ? err : "I/O Error");
+            g_focus = 5;
+        }
+    } else {
+        snprintf(g_err_modal_msg, sizeof(g_err_modal_msg), "File sumber tidak terbaca. Tekan SELECT untuk refresh USB.");
+        g_focus = 5;
+    }
+    free(tasks);
+    reload_files();
+}
+
+static void prepare_pkg_install_dialog(int multi_mode) {
+    g_pkg_count = 0;
+    g_pkg_total_sz = 0;
+    size_t pl = strlen(g_cur_path);
+    const char *sep = (pl > 0 && g_cur_path[pl - 1] == '/') ? "" : "/";
+
+    if (!multi_mode) {
+        /* Mode SATUAN: hanya 1 file .PKG yang sedang disorot */
+        if (g_entry_count > 0 && !g_entries[g_entry_cur].is_dir && has_ext(g_entries[g_entry_cur].name, ".pkg")) {
+            snprintf(g_pkg_paths[0], MAX_PATH_LEN, "%s%s%s", g_cur_path, sep, g_entries[g_entry_cur].name);
+            snprintf(g_pkg_names[0], 256, "%s", g_entries[g_entry_cur].name);
+            g_pkg_total_sz = g_entries[g_entry_cur].size;
+            g_pkg_count = 1;
+        }
+    } else {
+        /* Mode MULTI / AUTO-PARTS: semua .PKG yang ditandai Kotak, atau otomatis semua PART serangkaian */
+        int any = (count_selected_entries() > 0);
+        if (any) {
+            for (int i = 0; i < g_entry_count && g_pkg_count < 64; i++) {
+                if (g_entries[i].selected && !g_entries[i].is_dir && has_ext(g_entries[i].name, ".pkg")) {
+                    snprintf(g_pkg_paths[g_pkg_count], MAX_PATH_LEN, "%s%s%s", g_cur_path, sep, g_entries[i].name);
+                    snprintf(g_pkg_names[g_pkg_count], 256, "%s", g_entries[i].name);
+                    g_pkg_total_sz += g_entries[i].size;
+                    g_pkg_count++;
+                }
+            }
+        } else if (g_entry_count > 0 && !g_entries[g_entry_cur].is_dir && has_ext(g_entries[g_entry_cur].name, ".pkg")) {
+            const char *cur_name = g_entries[g_entry_cur].name;
+            for (int i = 0; i < g_entry_count && g_pkg_count < 64; i++) {
+                if (!g_entries[i].is_dir && has_ext(g_entries[i].name, ".pkg")) {
+                    if (i == g_entry_cur || pkg_is_same_series(cur_name, g_entries[i].name)) {
+                        snprintf(g_pkg_paths[g_pkg_count], MAX_PATH_LEN, "%s%s%s", g_cur_path, sep, g_entries[i].name);
+                        snprintf(g_pkg_names[g_pkg_count], 256, "%s", g_entries[i].name);
+                        g_pkg_total_sz += g_entries[i].size;
+                        g_pkg_count++;
+                    }
+                }
+            }
+        }
+    }
+
+    if (g_pkg_count > 0) {
+        g_modal_btn = 0;
+        g_focus = 3;
+    } else {
+        snprintf(g_toast, sizeof(g_toast), "Sorot atau tandai file .PKG terlebih dahulu.");
+    }
+}
+
+static void execute_pkg_queue(void) {
+    char err[256] = "";
+    for (int i = 0; i < g_pkg_count; i++) {
+        char sub[64];
+        snprintf(sub, sizeof(sub), "Menyiapkan PKG %d dari %d ke antrean XMB...", i + 1, g_pkg_count);
+        show_busy_modal("Preparing PKG...", sub, g_pkg_names[i], ((i + 1) * 100) / g_pkg_count);
+
+        int rc = fs_queue_pkg_for_xmb(g_pkg_paths[i], g_pkg_names[i], render_copy_modal, check_pad_cancel, NULL, err, sizeof(err));
+        if (rc != 0) {
+            snprintf(g_err_modal_msg, sizeof(g_err_modal_msg), "Gagal antre PKG (%d): %s", rc, err[0] ? err : "I/O Error");
+            g_focus = 5;
+            return;
+        }
+    }
+    g_modal_btn = 0;
+    g_focus = 4; /* Ready to install -> Exit to XMB / Stay here */
+}
+
+static void run_menu_action(int idx) {
+    g_focus = 0;
+    g_toast[0] = '\0';
+    if (idx == 0) {
+        queue_clipboard(0);
+        execute_copy_to_dir("/dev_hdd0/PS3ISO");
+    } else if (idx == 1) {
+        prepare_pkg_install_dialog(0); /* Satuan */
+    } else if (idx == 2) {
+        prepare_pkg_install_dialog(1); /* Multi / Auto-Parts */
+    } else if (idx == 3) {
+        queue_clipboard(0);
+    } else if (idx == 4) {
+        queue_clipboard(1);
+    } else if (idx == 5) {
+        execute_copy_to_dir(g_cur_path);
+    } else if (idx == 6) {
+        char nf[MAX_PATH_LEN];
+        for (int n = 1; n < 100; n++) {
+            size_t pl = strlen(g_cur_path);
+            snprintf(nf, sizeof(nf), (pl > 0 && g_cur_path[pl - 1] == '/') ? "%sNewFolder_%d" : "%s/NewFolder_%d", g_cur_path, n);
+            if (!fs_path_exists(nf)) { fs_mkdir_p(nf); break; }
+        }
+        reload_files();
+        snprintf(g_toast, sizeof(g_toast), "Folder baru berhasil dibuat.");
+    } else if (idx == 7) {
+        int any = (count_selected_entries() > 0);
+        int total_del = any ? count_selected_entries() : (g_entry_count > 0 ? 1 : 0);
+        int done = 0;
+        for (int i = 0; i < g_entry_count; i++) {
+            if (any ? g_entries[i].selected : (i == g_entry_cur)) {
+                char p[MAX_PATH_LEN];
+                size_t pl = strlen(g_cur_path);
+                snprintf(p, sizeof(p), (pl > 0 && g_cur_path[pl - 1] == '/') ? "%s%s" : "%s/%s", g_cur_path, g_entries[i].name);
+                fs_delete_recursive_cb(p, &done, total_del, on_delete_progress, NULL);
+            }
+        }
+        reload_files();
+        snprintf(g_toast, sizeof(g_toast), "Selesai! %d item telah dihapus permanen.", done);
+    } else if (idx == 8) {
+        for (int i = 0; i < g_entry_count; i++) g_entries[i].selected = 1;
+    } else if (idx == 9) {
+        do_refresh_devices();
+    } else if (idx == 10) {
+        show_busy_modal("Ejecting USB...", "Menutup & melepas partisi USB NTFS dengan aman", "", -1);
+        fs_ntfs_unmount_all();
+        rebuild_devices(0);
+        strcpy(g_cur_path, "/dev_hdd0");
+        for (int i = 0; i < g_dev_count; i++) {
+            if (strcmp(g_devices[i].path, "/dev_hdd0") == 0) { g_dev_cur = i; break; }
+        }
+        reload_files();
+        snprintf(g_info_modal_title, sizeof(g_info_modal_title), "USB External Aman Dicabut!");
+        snprintf(g_info_modal_msg, sizeof(g_info_modal_msg), "Semua partisi NTFS sudah di-unmount. Silakan cabut kabel HDD USB.");
+        g_focus = 7;
+    }
+}
+
+int main(int argc, char *argv[]) {
+    (void)argc; (void)argv;
+    sysUtilRegisterCallback(0, sysutil_cb, NULL);
+    ioPadInit(7);
+    if (gfx_init() != 0) return 1;
+
+    gfx_load_fonts("/dev_hdd0/game/NASIVA001/USRDIR/fonts/DejaVuSans.ttf",
+                   "/dev_hdd0/game/NASIVA001/USRDIR/fonts/DejaVuSans-Bold.ttf");
+
+    /* Tampilkan splash screen langsung < 0.2 detik agar tidak layar hitam lama saat startup */
+    gfx_draw_bg();
+    gfx_text_center(SCREEN_W / 2, SCREEN_H / 2 - 20, "NASIVA STORAGE", 42.0f, COL_WHITE, 1);
+    gfx_text_center(SCREEN_W / 2, SCREEN_H / 2 + 24, "nasivabekasi.com  |  Memuat perangkat...", 18.0f, COL_SILVER, 0);
+    gfx_flip();
+
+    rebuild_devices(1);
+    /* Buka /dev_hdd0 lebih dulu (instan!) sementara USB NTFS sudah siap di sidebar kiri */
+    strcpy(g_cur_path, "/dev_hdd0");
+    for (int i = 0; i < g_dev_count; i++) {
+        if (strcmp(g_devices[i].path, "/dev_hdd0") == 0) { g_dev_cur = i; break; }
+    }
+    reload_files();
+
+    padInfo pi; padData pd;
+    uint32_t prev = 0;
+    uint64_t hold_start = 0, last_rep = 0, last_usb_check = now_ms();
+    int dirty = 1;
+    int last_min = -1;
+
+    while (g_running) {
+        sysUtilCheckCallback();
+        ioPadGetInfo(&pi);
+        uint32_t btn = 0;
+        if (!g_xmb_open && pi.status[0]) {
+            ioPadGetData(0, &pd);
+            if (pd.BTN_UP)       btn |= (1 << 0);
+            if (pd.BTN_DOWN)     btn |= (1 << 1);
+            if (pd.BTN_CROSS)    btn |= (1 << 2);
+            if (pd.BTN_CIRCLE)   btn |= (1 << 3);
+            if (pd.BTN_SQUARE)   btn |= (1 << 4);
+            if (pd.BTN_TRIANGLE) btn |= (1 << 5);
+            if (pd.BTN_L1)       btn |= (1 << 6);
+            if (pd.BTN_R1)       btn |= (1 << 7);
+            if (pd.BTN_START)    btn |= (1 << 8);
+            if (pd.BTN_SELECT)   btn |= (1 << 9);
+            if (pd.BTN_LEFT)     btn |= (1 << 10);
+            if (pd.BTN_RIGHT)    btn |= (1 << 11);
+        }
+
+        uint32_t p = btn & ~prev;
+        uint64_t t = now_ms();
+
+        if (btn & ((1 << 0) | (1 << 1))) {
+            if (!(prev & ((1 << 0) | (1 << 1)))) { hold_start = t; last_rep = t; }
+            else if ((t - hold_start) > 260 && (t - last_rep) > 65) {
+                p |= (btn & ((1 << 0) | (1 << 1)));
+                last_rep = t;
+            }
+        }
+        prev = btn;
+
+        if ((t - last_usb_check) > 2000 && g_focus < 3) {
+            last_usb_check = t;
+            uint32_t cur_mask = probe_usb_mask();
+            if (cur_mask != g_usb_mask) {
+                rebuild_devices(0);
+                snprintf(g_toast, sizeof(g_toast), "Perubahan USB terdeteksi! Tekan SELECT jika HDD NTFS.");
+                dirty = 1;
+            }
+        }
+
+        if (p) {
+            dirty = 1;
+            if (p & (1 << 8)) { g_running = 0; break; }
+
+            if (g_focus == 5 || g_focus == 6 || g_focus == 7) {
+                if (p & ((1 << 2) | (1 << 3))) g_focus = 0;
+            } else if (g_focus == 4) {
+                if (p & ((1 << 10) | (1 << 11))) g_modal_btn ^= 1;
+                if (p & (1 << 2)) {
+                    if (g_modal_btn == 0) { g_running = 0; break; } /* Exit to XMB */
+                    else g_focus = 0;
+                }
+                if (p & (1 << 3)) g_focus = 0;
+            } else if (g_focus == 3) {
+                if (p & ((1 << 10) | (1 << 11))) g_modal_btn ^= 1;
+                if (p & (1 << 2)) {
+                    if (g_modal_btn == 0) execute_pkg_queue();
+                    else g_focus = 0;
+                }
+                if (p & (1 << 3)) g_focus = 0;
+            } else if (p & (1 << 9)) {
+                do_refresh_devices();
+            } else if (g_focus == 2) {
+                if (p & (1 << 0)) g_menu_cur = (g_menu_cur + MENU_COUNT - 1) % MENU_COUNT;
+                if (p & (1 << 1)) g_menu_cur = (g_menu_cur + 1) % MENU_COUNT;
+                if (p & (1 << 2)) run_menu_action(g_menu_cur);
+                if (p & ((1 << 3) | (1 << 5))) g_focus = 0;
+            } else if (g_focus == 1) {
+                if (p & (1 << 0)) { if (g_dev_cur > 0) g_dev_cur--; }
+                if (p & (1 << 1)) { if (g_dev_cur + 1 < g_dev_count) g_dev_cur++; }
+                if (p & ((1 << 2) | (1 << 7) | (1 << 11))) {
+                    if (g_dev_count > 0) {
+                        strncpy(g_cur_path, g_devices[g_dev_cur].path, sizeof(g_cur_path) - 1);
+                        g_entry_cur = 0; g_entry_scroll = 0;
+                        reload_files();
+                    }
+                    g_focus = 0;
+                }
+                if (p & ((1 << 3) | (1 << 6))) g_focus = 0;
+            } else {
+                if (p & (1 << 0)) {
+                    if (g_entry_cur > 0) g_entry_cur--;
+                    if (g_entry_cur < g_entry_scroll) g_entry_scroll = g_entry_cur;
+                }
+                if (p & (1 << 1)) {
+                    if (g_entry_cur + 1 < g_entry_count) g_entry_cur++;
+                    if (g_entry_cur >= g_entry_scroll + VISIBLE_ROWS) g_entry_scroll = g_entry_cur - VISIBLE_ROWS + 1;
+                }
+                if (p & (1 << 2)) {
+                    if (g_entry_count > 0) {
+                        if (g_entries[g_entry_cur].is_dir) {
+                            char next[MAX_PATH_LEN];
+                            size_t pl = strlen(g_cur_path);
+                            snprintf(next, sizeof(next), (pl > 0 && g_cur_path[pl - 1] == '/') ? "%s%s" : "%s/%s",
+                                     g_cur_path, g_entries[g_entry_cur].name);
+                            strncpy(g_cur_path, next, sizeof(g_cur_path) - 1);
+                            g_entry_cur = 0; g_entry_scroll = 0;
+                            reload_files();
+                        } else if (has_ext(g_entries[g_entry_cur].name, ".pkg")) {
+                            prepare_pkg_install_dialog(count_selected_entries() > 0 ? 1 : 0);
+                        }
+                    }
+                }
+                if (p & (1 << 3)) {
+                    size_t len = strlen(g_cur_path);
+                    if (len > 1 && g_cur_path[len - 1] == '/') g_cur_path[len - 1] = '\0';
+                    char *sl = strrchr(g_cur_path, '/');
+                    if (sl && sl != g_cur_path) {
+                        if (*(sl - 1) == ':') *(sl + 1) = '\0';
+                        else *sl = '\0';
+                        g_entry_cur = 0; g_entry_scroll = 0;
+                        reload_files();
+                    }
+                }
+                if (p & (1 << 4)) {
+                    if (g_entry_count > 0) {
+                        g_entries[g_entry_cur].selected ^= 1;
+                        if (g_entry_cur + 1 < g_entry_count) g_entry_cur++;
+                        if (g_entry_cur >= g_entry_scroll + VISIBLE_ROWS) g_entry_scroll = g_entry_cur - VISIBLE_ROWS + 1;
+                    }
+                }
+                if (p & (1 << 5)) { g_focus = 2; g_menu_cur = (g_clip_count > 0) ? 5 : 0; }
+                if (p & ((1 << 6) | (1 << 10))) g_focus = 1;
+            }
+        }
+
+        time_t nt = time(NULL);
+        struct tm *tmv = localtime(&nt);
+        if (tmv && tmv->tm_min != last_min) { last_min = tmv->tm_min; dirty = 1; }
+
+        if (dirty) {
+            draw_main_ui();
+            gfx_flip();
+            dirty = 0;
+        } else {
+            /* Wajib tetap flip RSX di VSync agar tombol logo PS (In-Game XMB) tidak pernah ngehang! */
+            gfx_flip_idle();
+        }
+    }
+
+    fs_ntfs_unmount_all();
+    gfx_shutdown();
+    ioPadEnd();
+    return 0;
+}

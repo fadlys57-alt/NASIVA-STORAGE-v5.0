@@ -1,0 +1,104 @@
+#ifndef PS3FM_FS_OPS_H
+#define PS3FM_FS_OPS_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#define MAX_PATH_LEN     512
+#define MAX_ENTRIES      1024
+#define MAX_SPLIT_PARTS  64
+#define MAX_COPY_SUMMARY 32
+#define COPY_BUF_SIZE    (1024 * 1024) /* 1 MB 64-byte aligned: throughput USB NTFS -> HDD maksimal */
+
+typedef struct {
+    char     name[256];
+    uint64_t size;
+    int      is_dir;
+    int      selected;
+} FileEntry;
+
+typedef struct {
+    char     src_path[MAX_PATH_LEN];
+    char     dst_path[MAX_PATH_LEN];
+    uint64_t file_size;
+    int      split_parts; /* 0 = file normal; >=2 = split ISO (.0, .1, ...) otomatis digabung ke dst_path */
+} CopyTask;
+
+typedef struct {
+    char     name[256];
+    uint64_t size_bytes;
+    uint32_t elapsed_sec;
+    int      merged_parts;
+} CopySummaryItem;
+
+typedef struct {
+    int             count;
+    CopySummaryItem items[MAX_COPY_SUMMARY];
+    uint64_t        total_bytes;
+    uint32_t        total_sec;
+    double          avg_mbps;
+} CopySummary;
+
+typedef struct {
+    int      current_index;
+    int      total_files;
+    char     current_name[256];
+
+    uint64_t current_file_size;
+    uint64_t current_file_copied;
+
+    uint64_t total_bytes;
+    uint64_t total_copied;
+
+    double   speed_mbps;
+    uint32_t eta_seconds;
+    int      cancelled;
+} CopyProgress;
+
+typedef void (*ProgressCallback)(const CopyProgress *prog, void *userdata);
+typedef int  (*CancelCheckCallback)(void *userdata);
+typedef void (*DeleteProgressCallback)(int current_idx, int total_items, const char *name, void *userdata);
+
+int  calc_percent_u64(uint64_t copied, uint64_t total);
+void format_bytes_str(uint64_t bytes, char *out, size_t out_len);
+void format_eta_str(uint32_t seconds, char *out, size_t out_len);
+void format_duration_str(uint32_t seconds, char *out, size_t out_len);
+int  extract_ps3_title_id(const char *filename, char out_id[10]);
+
+/* Deteksi apakah path adalah file split ISO pertama (.iso.0) atau lanjutan (.iso.1..9) */
+int  is_split_iso_first(const char *path, char *base_iso_out, size_t out_len);
+int  is_split_iso_cont(const char *path);
+
+int  fs_ntfs_mount_all(void);
+void fs_ntfs_unmount_all(void);
+int  fs_get_ntfs_count(void);
+const char *fs_get_ntfs_name(int index);
+
+int  fs_list_dir(const char *path, FileEntry *entries, int max_entries);
+int  fs_mkdir_p(const char *path);
+int  fs_delete_recursive(const char *path);
+int  fs_delete_recursive_cb(const char *path, int *done_cnt, int total_est,
+                            DeleteProgressCallback on_del, void *userdata);
+int  fs_path_exists(const char *path);
+unsigned char *fs_read_small_file(const char *path, size_t max_bytes, size_t *out_len);
+
+int  fs_collect_copy_tasks(const char *src_path, const char *dst_path,
+                           CopyTask *tasks, int *task_count, int max_tasks,
+                           uint64_t *total_bytes_out);
+
+int  fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_bytes,
+                           ProgressCallback on_progress,
+                           CancelCheckCallback check_cancel,
+                           void *userdata,
+                           CopySummary *summary_out,
+                           char *err_out, size_t err_len);
+
+int  fs_queue_pkg_for_xmb(const char *pkg_path, const char *pkg_name,
+                          ProgressCallback on_progress,
+                          CancelCheckCallback check_cancel,
+                          void *userdata,
+                          char *err_out, size_t err_len);
+
+int  pkg_is_same_series(const char *name_a, const char *name_b);
+
+#endif /* PS3FM_FS_OPS_H */
