@@ -312,7 +312,7 @@ static void draw_main_ui(void) {
     int right_edge = SCREEN_W - PAD_X;
     gfx_text_right(right_edge, PAD_Y + 25, clk, 26.0f, COL_WHITE, 1);
     gfx_rounded_rect(right_edge - 296, PAD_Y + 2, 198, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
-    gfx_text_center(right_edge - 197, PAD_Y + 21, "NASIVA STORAGE v5.6", 13.0f, COL_WHITE, 1);
+    gfx_text_center(right_edge - 197, PAD_Y + 21, "NASIVA STORAGE v5.7", 13.0f, COL_WHITE, 1);
 
     /* Baris 1 Header (realtime): CPU, RSX, FAN %, Play Time */
     uint32_t up_sec = (g_start_ms > 0) ? (uint32_t)((now_ms() - g_start_ms) / 1000ULL) : 0;
@@ -760,16 +760,21 @@ static void render_copy_modal(const CopyProgress *prog, void *userdata) {
             const GameGroup *gr = &dctx->groups[g];
             if (prog->current_index >= gr->start_task && prog->current_index <= gr->end_task) {
                 disp_name = gr->label;
-                disp_size = gr->total_bytes;
-                if (prog->total_copied >= gr->bytes_before) {
-                    disp_copied = prog->total_copied - gr->bytes_before;
-                    if (disp_copied > disp_size) disp_copied = disp_size;
-                } else {
-                    disp_copied = 0;
-                }
                 int f_in_game = prog->current_index - gr->start_task + 1;
                 snprintf(step_txt, sizeof(step_txt), "Game %d of %d  (File %d / %d)",
                          g + 1, dctx->count, f_in_game, gr->file_count);
+                if (gr->total_bytes > 0) {
+                    disp_size = gr->total_bytes;
+                    if (prog->total_copied >= gr->bytes_before) {
+                        disp_copied = prog->total_copied - gr->bytes_before;
+                        if (disp_copied > disp_size) disp_copied = disp_size;
+                    } else {
+                        disp_copied = 0;
+                    }
+                } else {
+                    disp_copied = prog->current_file_copied;
+                    disp_size   = prog->current_file_size;
+                }
                 break;
             }
         }
@@ -793,11 +798,18 @@ static void render_copy_modal(const CopyProgress *prog, void *userdata) {
     snprintf(stats, sizeof(stats), "%s / %s  |  %.1f MB/s  |  %s", s_fc, s_ft, prog->speed_mbps, eta);
     gfx_text_center(ox + ow / 2, oy + 236, stats, 17.0f, COL_SILVER, 1);
 
-    int tot_pct = calc_percent_u64(prog->total_copied, prog->total_bytes);
+    int tot_pct = (prog->total_bytes > 0)
+                  ? calc_percent_u64(prog->total_copied, prog->total_bytes)
+                  : calc_percent_u64((uint64_t)prog->current_index, (uint64_t)(prog->total_files > 0 ? prog->total_files : 1));
     char s_tc[32], s_tt[32], tot_line[128];
     format_bytes_str(prog->total_copied, s_tc, sizeof(s_tc));
-    format_bytes_str(prog->total_bytes, s_tt, sizeof(s_tt));
-    snprintf(tot_line, sizeof(tot_line), "Total Queue: %d%%  (%s / %s)", tot_pct, s_tc, s_tt);
+    if (prog->total_bytes > 0) {
+        format_bytes_str(prog->total_bytes, s_tt, sizeof(s_tt));
+        snprintf(tot_line, sizeof(tot_line), "Total Queue: %d%%  (%s / %s)", tot_pct, s_tc, s_tt);
+    } else {
+        snprintf(tot_line, sizeof(tot_line), "Total Queue: %d%%  (Disalin: %s  |  File %d / %d)",
+                 tot_pct, s_tc, prog->current_index, prog->total_files);
+    }
     gfx_text_center(ox + ow / 2, oy + 280, tot_line, 16.0f, COL_LIGHT, 1);
     gfx_progress_bar(ox + 120, oy + 294, ow - 240, 14, tot_pct, COL_SILVER);
 
@@ -962,7 +974,7 @@ static void execute_copy_to_dir(const char *target_dir) {
                 for (int g = 0; g < dctx->count; g++) {
                     const GameGroup *gr = &dctx->groups[g];
                     snprintf(g_copy_summary.items[g].name, 256, "%s", gr->label);
-                    g_copy_summary.items[g].size_bytes = gr->total_bytes;
+                    g_copy_summary.items[g].size_bytes = (gr->total_bytes > 0) ? gr->total_bytes : (dctx->count == 1 ? g_copy_summary.total_bytes : 0);
                     g_copy_summary.items[g].merged_parts = 0;
                     if (dctx->count == 1) {
                         g_copy_summary.items[g].elapsed_sec = g_copy_summary.total_sec;
@@ -974,7 +986,7 @@ static void execute_copy_to_dir(const char *target_dir) {
                     }
                 }
             }
-            char sz[32]; format_bytes_str(total_bytes, sz, sizeof(sz));
+            char sz[32]; format_bytes_str(g_copy_summary.total_bytes > 0 ? g_copy_summary.total_bytes : total_bytes, sz, sizeof(sz));
             snprintf(g_toast, sizeof(g_toast), "Selesai! %d game (%s) disalin ke %s",
                      (has_multi_file_folder && dctx && dctx->count > 0) ? dctx->count : task_count, sz, target_dir);
             g_clip_count = 0;

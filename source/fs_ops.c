@@ -444,92 +444,87 @@ int fs_delete_recursive(const char *path) {
     return fs_delete_recursive_cb(path, NULL, 1, NULL, NULL);
 }
 
-int fs_collect_copy_tasks(const char *src_path, const char *dst_path,
-                          CopyTask *tasks, int *task_count, int max_tasks,
-                          uint64_t *total_bytes_out) {
-    uint64_t fsz = 0;
-    int is_dir = 0;
-    if (fs_stat_size(src_path, &fsz, &is_dir) != 0) return -1;
+static int add_file_task(const char *src_path, const char *dst_path, uint64_t known_sz,
+                         CopyTask *tasks, int *task_count, int max_tasks,
+                         uint64_t *total_bytes_out) {
+    if (*task_count >= max_tasks) return -2;
 
-    if (!is_dir) {
-        if (*task_count >= max_tasks) return -2;
-
-        /*
-         * AUTO-MERGE SPLIT ISO (.iso.0, .iso.1, .iso.2, ... -> 1 file .iso utuh!)
-         * Berlaku otomatis saat menyalin file .iso.0 ke /dev_hdd0 (internal PS3)
-         */
-        char src_base[MAX_PATH_LEN], dst_base[MAX_PATH_LEN];
-        int dst_is_hdd = (strncmp(dst_path, "/dev_hdd0", 9) == 0);
+    char src_base[MAX_PATH_LEN], dst_base[MAX_PATH_LEN];
+    int dst_is_hdd = (strncmp(dst_path, "/dev_hdd0", 9) == 0);
 #ifndef __lv2ppu__
-        /* Izinkan tes host untuk memverifikasi auto-merge juga */
-        dst_is_hdd = 1;
+    dst_is_hdd = 1;
 #endif
-        int split_fmt = is_split_iso_first(src_path, src_base, sizeof(src_base));
-        if (dst_is_hdd && split_fmt > 0 && is_split_iso_first(dst_path, dst_base, sizeof(dst_base)) > 0) {
-            uint64_t merged_sz = fsz;
-            int parts = 1;
-            for (int p = 1; p < MAX_SPLIT_PARTS; p++) {
-                char part_path[MAX_PATH_LEN];
-                if (split_fmt == 3)      snprintf(part_path, sizeof(part_path), "%s.666%02d", src_base, p);
-                else if (split_fmt == 2) snprintf(part_path, sizeof(part_path), "%s.%02d", src_base, p);
-                else                     snprintf(part_path, sizeof(part_path), "%s.%d", src_base, p);
-                uint64_t psz = 0; int pdir = 0;
-                if (fs_stat_size(part_path, &psz, &pdir) == 0 && !pdir) {
-                    merged_sz += psz;
-                    parts++;
-                } else {
-                    break;
-                }
-            }
-            if (parts >= 2) {
-                /* Tambahkan .iso HANYA untuk file di folder PS3ISO atau jika file hasil gabungan
-                 * memang belum punya ekstensi asli (jangan tambahkan .iso pada file .psarc/.rpf/.cpk di hdd0/game!) */
-                const char *fn_only = strrchr(dst_base, '/');
-                fn_only = fn_only ? (fn_only + 1) : dst_base;
-                const char *ext_dot = strrchr(fn_only, '.');
-                int is_ps3iso_dir = (strstr(dst_path, "/PS3ISO/") != NULL);
-                int has_known_ext = (ext_dot && strlen(ext_dot) >= 2 && strlen(ext_dot) <= 6);
-                size_t dlen = strlen(dst_base);
-                if ((is_ps3iso_dir || (split_fmt != 3 && !has_known_ext)) &&
-                    (dlen < 4 || strcasecmp(dst_base + dlen - 4, ".iso") != 0)) {
-                    strncat(dst_base, ".iso", sizeof(dst_base) - dlen - 1);
-                }
-                CopyTask *t = &tasks[*task_count];
-                strncpy(t->src_path, src_base, MAX_PATH_LEN - 1); t->src_path[MAX_PATH_LEN - 1] = '\0';
-                strncpy(t->dst_path, dst_base, MAX_PATH_LEN - 1); t->dst_path[MAX_PATH_LEN - 1] = '\0';
-                t->file_size   = merged_sz;
-                t->split_parts = (split_fmt << 16) | parts; /* format di high-word, jumlah part di low-word */
-                *total_bytes_out += merged_sz;
-                (*task_count)++;
-                return 0;
+    int split_fmt = is_split_iso_first(src_path, src_base, sizeof(src_base));
+    if (dst_is_hdd && split_fmt > 0 && is_split_iso_first(dst_path, dst_base, sizeof(dst_base)) > 0) {
+        uint64_t fsz = known_sz;
+        if (fsz == 0) { int d = 0; fs_stat_size(src_path, &fsz, &d); }
+        uint64_t merged_sz = fsz;
+        int parts = 1;
+        for (int p = 1; p < MAX_SPLIT_PARTS; p++) {
+            char part_path[MAX_PATH_LEN];
+            if (split_fmt == 3)      snprintf(part_path, sizeof(part_path), "%s.666%02d", src_base, p);
+            else if (split_fmt == 2) snprintf(part_path, sizeof(part_path), "%s.%02d", src_base, p);
+            else                     snprintf(part_path, sizeof(part_path), "%s.%d", src_base, p);
+            uint64_t psz = 0; int pdir = 0;
+            if (fs_stat_size(part_path, &psz, &pdir) == 0 && !pdir) {
+                merged_sz += psz;
+                parts++;
+            } else {
+                break;
             }
         }
-
-        CopyTask *t = &tasks[*task_count];
-        strncpy(t->src_path, src_path, MAX_PATH_LEN - 1); t->src_path[MAX_PATH_LEN - 1] = '\0';
-        strncpy(t->dst_path, dst_path, MAX_PATH_LEN - 1); t->dst_path[MAX_PATH_LEN - 1] = '\0';
-        t->file_size   = fsz;
-        t->split_parts = 0;
-        *total_bytes_out += fsz;
-        (*task_count)++;
-        return 0;
+        if (parts >= 2) {
+            const char *fn_only = strrchr(dst_base, '/');
+            fn_only = fn_only ? (fn_only + 1) : dst_base;
+            const char *ext_dot = strrchr(fn_only, '.');
+            int is_ps3iso_dir = (strstr(dst_path, "/PS3ISO/") != NULL);
+            int has_known_ext = (ext_dot && strlen(ext_dot) >= 2 && strlen(ext_dot) <= 6);
+            size_t dlen = strlen(dst_base);
+            if ((is_ps3iso_dir || (split_fmt != 3 && !has_known_ext)) &&
+                (dlen < 4 || strcasecmp(dst_base + dlen - 4, ".iso") != 0)) {
+                strncat(dst_base, ".iso", sizeof(dst_base) - dlen - 1);
+            }
+            CopyTask *t = &tasks[*task_count];
+            strncpy(t->src_path, src_base, MAX_PATH_LEN - 1); t->src_path[MAX_PATH_LEN - 1] = '\0';
+            strncpy(t->dst_path, dst_base, MAX_PATH_LEN - 1); t->dst_path[MAX_PATH_LEN - 1] = '\0';
+            t->file_size   = merged_sz;
+            t->split_parts = (split_fmt << 16) | parts;
+            *total_bytes_out += merged_sz;
+            (*task_count)++;
+            return 0;
+        }
     }
 
-    /* Direktori tujuan dibuat saat copy (dengan cache) agar fase Preparing Copy jauh lebih cepat */
+    CopyTask *t = &tasks[*task_count];
+    strncpy(t->src_path, src_path, MAX_PATH_LEN - 1); t->src_path[MAX_PATH_LEN - 1] = '\0';
+    strncpy(t->dst_path, dst_path, MAX_PATH_LEN - 1); t->dst_path[MAX_PATH_LEN - 1] = '\0';
+    t->file_size   = known_sz;
+    t->split_parts = 0;
+    *total_bytes_out += known_sz;
+    (*task_count)++;
+    return 0;
+}
 
+static int collect_dir_recursive(const char *src_path, const char *dst_path,
+                                 CopyTask *tasks, int *task_count, int max_tasks,
+                                 uint64_t *total_bytes_out) {
 #ifdef USE_NTFS
     if (is_ntfs_path(src_path)) {
         char nsrc[MAX_PATH_LEN]; ntfs_norm(src_path, nsrc, sizeof(nsrc));
         DIR_ITER *pdir = ps3ntfs_diropen(nsrc);
         if (!pdir) return -1;
         char fname[256]; struct stat cst;
-        while (ps3ntfs_dirnext(pdir, fname, &cst) == 0) {
+        while (*task_count < max_tasks && ps3ntfs_dirnext(pdir, fname, &cst) == 0) {
             if (strcmp(fname, ".") == 0 || strcmp(fname, "..") == 0) continue;
             char next_src[MAX_PATH_LEN], next_dst[MAX_PATH_LEN];
             join_path(src_path, fname, next_src, sizeof(next_src));
             join_path(dst_path, fname, next_dst, sizeof(next_dst));
-            if (is_split_cont_with_first(next_src)) continue; /* Sudah digabung lewat .iso.0 */
-            fs_collect_copy_tasks(next_src, next_dst, tasks, task_count, max_tasks, total_bytes_out);
+            if (S_ISDIR(cst.st_mode)) {
+                collect_dir_recursive(next_src, next_dst, tasks, task_count, max_tasks, total_bytes_out);
+            } else {
+                if (is_split_cont_with_first(next_src)) continue;
+                add_file_task(next_src, next_dst, (uint64_t)cst.st_size, tasks, task_count, max_tasks, total_bytes_out);
+            }
         }
         ps3ntfs_dirclose(pdir);
         return 0;
@@ -537,33 +532,69 @@ int fs_collect_copy_tasks(const char *src_path, const char *dst_path,
 #endif
 
 #ifdef __lv2ppu__
+    /* PS3 LV2 (FAT32 USB & HDD0): hindari sysLv2FsStat() O(N^2) di folder besar!
+     * Gunakan dent.d_type langsung (1=dir, 2=file). Untuk file biasa di USB FAT32,
+     * file_size dibaca instan O(1) via sysLv2FsFstat() saat file dibuka untuk copy! */
+    int fast_usb_fat = (strncmp(src_path, "/dev_usb", 8) == 0);
     s32 dfd = -1;
     if (sysLv2FsOpenDir(src_path, &dfd) != 0) return -1;
     sysFSDirent dent; u64 nread = 0;
-    while (sysLv2FsReadDir(dfd, &dent, &nread) == 0 && nread > 0) {
+    while (*task_count < max_tasks && sysLv2FsReadDir(dfd, &dent, &nread) == 0 && nread > 0) {
         if (strcmp(dent.d_name, ".") == 0 || strcmp(dent.d_name, "..") == 0) continue;
         char next_src[MAX_PATH_LEN], next_dst[MAX_PATH_LEN];
         join_path(src_path, dent.d_name, next_src, sizeof(next_src));
         join_path(dst_path, dent.d_name, next_dst, sizeof(next_dst));
-        if (is_split_cont_with_first(next_src)) continue;
-        fs_collect_copy_tasks(next_src, next_dst, tasks, task_count, max_tasks, total_bytes_out);
+        if (dent.d_type == 1) {
+            collect_dir_recursive(next_src, next_dst, tasks, task_count, max_tasks, total_bytes_out);
+        } else if (dent.d_type == 2 && fast_usb_fat) {
+            if (is_split_cont_with_first(next_src)) continue;
+            add_file_task(next_src, next_dst, 0, tasks, task_count, max_tasks, total_bytes_out);
+        } else {
+            uint64_t sz = 0; int isd = 0;
+            if (fs_stat_size(next_src, &sz, &isd) != 0) continue;
+            if (isd) {
+                collect_dir_recursive(next_src, next_dst, tasks, task_count, max_tasks, total_bytes_out);
+            } else {
+                if (is_split_cont_with_first(next_src)) continue;
+                add_file_task(next_src, next_dst, sz, tasks, task_count, max_tasks, total_bytes_out);
+            }
+        }
     }
     sysLv2FsCloseDir(dfd);
+    return 0;
 #else
     DIR *dir = opendir(src_path);
     if (!dir) return -1;
     struct dirent *dent = NULL;
-    while ((dent = readdir(dir)) != NULL) {
+    while (*task_count < max_tasks && (dent = readdir(dir)) != NULL) {
         if (strcmp(dent->d_name, ".") == 0 || strcmp(dent->d_name, "..") == 0) continue;
         char next_src[MAX_PATH_LEN], next_dst[MAX_PATH_LEN];
         join_path(src_path, dent->d_name, next_src, sizeof(next_src));
         join_path(dst_path, dent->d_name, next_dst, sizeof(next_dst));
-        if (is_split_cont_with_first(next_src)) continue;
-        fs_collect_copy_tasks(next_src, next_dst, tasks, task_count, max_tasks, total_bytes_out);
+        uint64_t sz = 0; int isd = 0;
+        if (fs_stat_size(next_src, &sz, &isd) != 0) continue;
+        if (isd) {
+            collect_dir_recursive(next_src, next_dst, tasks, task_count, max_tasks, total_bytes_out);
+        } else {
+            if (is_split_cont_with_first(next_src)) continue;
+            add_file_task(next_src, next_dst, sz, tasks, task_count, max_tasks, total_bytes_out);
+        }
     }
     closedir(dir);
-#endif
     return 0;
+#endif
+}
+
+int fs_collect_copy_tasks(const char *src_path, const char *dst_path,
+                          CopyTask *tasks, int *task_count, int max_tasks,
+                          uint64_t *total_bytes_out) {
+    uint64_t fsz = 0;
+    int is_dir = 0;
+    if (fs_stat_size(src_path, &fsz, &is_dir) != 0) return -1;
+    if (!is_dir) {
+        return add_file_task(src_path, dst_path, fsz, tasks, task_count, max_tasks, total_bytes_out);
+    }
+    return collect_dir_recursive(src_path, dst_path, tasks, task_count, max_tasks, total_bytes_out);
 }
 
 typedef struct { int use_ntfs; int fd; } DirectFile;
@@ -826,6 +857,12 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
                 if (err_out) snprintf(err_out, err_len, "Gagal buka part %d: %.80s", p, disp_name);
                 result = -2; break;
             }
+#ifdef __lv2ppu__
+            if (prog.current_file_size == 0 && !f_in.use_ntfs && f_in.fd >= 0) {
+                sysFSStat fst;
+                if (sysLv2FsFstat((s32)f_in.fd, &fst) == 0) prog.current_file_size = (uint64_t)fst.st_size;
+            }
+#endif
 
             ssize_t nread = 0;
             for (;;) {
@@ -903,7 +940,7 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
         if (summary_out && summary_out->count < MAX_COPY_SUMMARY) {
             CopySummaryItem *si = &summary_out->items[summary_out->count++];
             snprintf(si->name, sizeof(si->name), "%.250s", disp_name);
-            si->size_bytes   = task->file_size;
+            si->size_bytes   = (task->file_size > 0) ? task->file_size : prog.current_file_copied;
             si->elapsed_sec  = (uint32_t)(get_time_sec() - file_start + 0.5);
             si->merged_parts = (abs_parts >= 2) ? abs_parts : 0;
         }
@@ -911,10 +948,11 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
 
     if (result == 0) {
         double tot_el = get_time_sec() - batch_start;
+        uint64_t final_bytes = (prog.total_copied > total_bytes) ? prog.total_copied : total_bytes;
         if (summary_out) {
-            summary_out->total_bytes = total_bytes;
+            summary_out->total_bytes = final_bytes;
             summary_out->total_sec   = (uint32_t)(tot_el + 0.5);
-            summary_out->avg_mbps    = (tot_el > 0.05) ? ((double)total_bytes / tot_el) / (1024.0 * 1024.0) : 0.0;
+            summary_out->avg_mbps    = (tot_el > 0.05) ? ((double)final_bytes / tot_el) / (1024.0 * 1024.0) : 0.0;
         }
         if (on_progress) on_progress(&prog, userdata);
     }
