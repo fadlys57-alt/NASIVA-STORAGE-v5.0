@@ -32,6 +32,9 @@ typedef struct {
 static volatile int g_running = 1;
 static volatile int g_xmb_open = 0;
 static volatile int g_need_redraw = 0;
+static volatile int g_copy_paused = 0;
+static CopyProgress g_last_prog;
+static void        *g_last_prog_ud = NULL;
 static Ps3SysInfo   g_sysinfo;
 static uint64_t     g_start_ms = 0;
 
@@ -312,7 +315,7 @@ static void draw_main_ui(void) {
     int right_edge = SCREEN_W - PAD_X;
     gfx_text_right(right_edge, PAD_Y + 25, clk, 26.0f, COL_WHITE, 1);
     gfx_rounded_rect(right_edge - 296, PAD_Y + 2, 198, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
-    gfx_text_center(right_edge - 197, PAD_Y + 21, "NASIVA STORAGE v5.7", 13.0f, COL_WHITE, 1);
+    gfx_text_center(right_edge - 197, PAD_Y + 21, "NASIVA STORAGE v5.8", 13.0f, COL_WHITE, 1);
 
     /* Baris 1 Header (realtime): CPU, RSX, FAN %, Play Time */
     uint32_t up_sec = (g_start_ms > 0) ? (uint32_t)((now_ms() - g_start_ms) / 1000ULL) : 0;
@@ -739,15 +742,18 @@ static void on_delete_progress(int cur_idx, int total_items, const char *name, v
 }
 
 static void render_copy_modal(const CopyProgress *prog, void *userdata) {
+    g_last_prog = *prog;
+    g_last_prog_ud = userdata;
     const CopyDisplayCtx *dctx = (const CopyDisplayCtx *)userdata;
     sysUtilCheckCallback();
     draw_main_ui();
     gfx_blend_rect(0, 0, SCREEN_W, SCREEN_H, COL_BLACK, 170);
 
-    int ox = 240, oy = 156, ow = 800, oh = 408;
+    int ox = 240, oy = 142, ow = 800, oh = 436;
     gfx_rounded_rect(ox, oy, ow, oh, 22, 0xFF0E0E12, COL_WHITE, 2);
 
-    gfx_text_center(ox + ow / 2, oy + 54, g_clip_is_cut ? "Moving" : "Copying", 32.0f, COL_WHITE, 1);
+    const char *hdr_txt = g_copy_paused ? "PAUSED" : (g_clip_is_cut ? "Moving" : "Copying");
+    gfx_text_center(ox + ow / 2, oy + 50, hdr_txt, 32.0f, COL_WHITE, 1);
 
     const char *disp_name = prog->current_name;
     uint64_t disp_copied  = prog->current_file_copied;
@@ -780,23 +786,34 @@ static void render_copy_modal(const CopyProgress *prog, void *userdata) {
         }
     }
 
-    gfx_text_center(ox + ow / 2, oy + 84, step_txt, 18.0f, COL_SILVER, 1);
+    gfx_text_center(ox + ow / 2, oy + 80, step_txt, 17.0f, COL_SILVER, 1);
 
     char fn[64]; snprintf(fn, sizeof(fn), "%.54s", disp_name);
-    gfx_text_center(ox + ow / 2, oy + 120, fn, 21.0f, COL_WHITE, 1);
+    gfx_text_center(ox + ow / 2, oy + 112, fn, 20.0f, COL_WHITE, 1);
 
-    int file_pct = calc_percent_u64(disp_copied, disp_size);
-    gfx_progress_bar(ox + 56, oy + 144, ow - 112, 22, file_pct, COL_WHITE);
+    /* Tampilkan nama file yang sedang disalin tepat di bawah judul game */
+    char cur_f[80];
+    snprintf(cur_f, sizeof(cur_f), "File: %.56s", prog->current_name);
+    gfx_text_center(ox + ow / 2, oy + 138, cur_f, 15.0f, COL_SILVER, 0);
+
+    int file_pct = (disp_size > 0)
+                   ? calc_percent_u64(disp_copied, disp_size)
+                   : calc_percent_u64((uint64_t)prog->current_index, (uint64_t)(prog->total_files > 0 ? prog->total_files : 1));
+    gfx_progress_bar(ox + 56, oy + 158, ow - 112, 22, file_pct, COL_WHITE);
 
     char pct_big[16]; snprintf(pct_big, sizeof(pct_big), "%d%%", file_pct);
-    gfx_text_center(ox + ow / 2, oy + 206, pct_big, 36.0f, COL_WHITE, 1);
+    gfx_text_center(ox + ow / 2, oy + 220, pct_big, 36.0f, COL_WHITE, 1);
 
     char s_fc[32], s_ft[32], eta[32], stats[160];
     format_bytes_str(disp_copied, s_fc, sizeof(s_fc));
-    format_bytes_str(disp_size, s_ft, sizeof(s_ft));
     format_eta_str(prog->eta_seconds, eta, sizeof(eta));
-    snprintf(stats, sizeof(stats), "%s / %s  |  %.1f MB/s  |  %s", s_fc, s_ft, prog->speed_mbps, eta);
-    gfx_text_center(ox + ow / 2, oy + 236, stats, 17.0f, COL_SILVER, 1);
+    if (disp_size > 0) {
+        format_bytes_str(disp_size, s_ft, sizeof(s_ft));
+        snprintf(stats, sizeof(stats), "%s / %s  |  %.1f MB/s  |  %s", s_fc, s_ft, prog->speed_mbps, eta);
+    } else {
+        snprintf(stats, sizeof(stats), "Disalin: %s  |  %.1f MB/s  |  %s", s_fc, prog->speed_mbps, eta);
+    }
+    gfx_text_center(ox + ow / 2, oy + 250, stats, 17.0f, COL_SILVER, 1);
 
     int tot_pct = (prog->total_bytes > 0)
                   ? calc_percent_u64(prog->total_copied, prog->total_bytes)
@@ -810,12 +827,15 @@ static void render_copy_modal(const CopyProgress *prog, void *userdata) {
         snprintf(tot_line, sizeof(tot_line), "Total Queue: %d%%  (Disalin: %s  |  File %d / %d)",
                  tot_pct, s_tc, prog->current_index, prog->total_files);
     }
-    gfx_text_center(ox + ow / 2, oy + 280, tot_line, 16.0f, COL_LIGHT, 1);
-    gfx_progress_bar(ox + 120, oy + 294, ow - 240, 14, tot_pct, COL_SILVER);
+    gfx_text_center(ox + ow / 2, oy + 294, tot_line, 16.0f, COL_LIGHT, 1);
+    gfx_progress_bar(ox + 120, oy + 310, ow - 240, 14, tot_pct, COL_SILVER);
 
-    gfx_circle(ox + ow / 2 - 44, oy + 356, 13, COL_WHITE);
-    gfx_text_center(ox + ow / 2 - 44, oy + 362, "O", 15.0f, COL_BLACK, 1);
-    gfx_text_ttf(ox + ow / 2 - 22, oy + 363, "Cancel", 19.0f, COL_WHITE, 1);
+    /* Tombol (X) Pause / Lanjut  dan  (O) Cancel */
+    gfx_ps_btn(ox + ow / 2 - 140, oy + 378, 13, PS_BTN_CROSS, COL_WHITE, COL_BLACK);
+    gfx_text_ttf(ox + ow / 2 - 118, oy + 385, g_copy_paused ? "Lanjut" : "Pause", 19.0f, COL_WHITE, 1);
+
+    gfx_ps_btn(ox + ow / 2 + 44, oy + 378, 13, PS_BTN_CIRCLE, COL_DARK_GRAY, COL_WHITE);
+    gfx_text_ttf(ox + ow / 2 + 66, oy + 385, "Cancel", 19.0f, COL_WHITE, 1);
 
     gfx_flip();
 }
@@ -829,6 +849,30 @@ static int check_pad_cancel(void *userdata) {
     if (pi.status[0]) {
         ioPadGetData(0, &pd);
         if (pd.len > 0 && pd.BTN_CIRCLE) return 1;
+        if (pd.len > 0 && pd.BTN_CROSS) {
+            /* Masuk mode PAUSE: tahan proses copy dengan aman sampai user tekan X lagi (Lanjut) atau O (Cancel) */
+            g_copy_paused = 1;
+            render_copy_modal(&g_last_prog, g_last_prog_ud);
+            /* Tunggu tombol X dilepas dulu */
+            int prev_x = 1;
+            while (g_running && g_copy_paused) {
+                sysUtilCheckCallback();
+                memset(&pi, 0, sizeof(pi));
+                memset(&pd, 0, sizeof(pd));
+                ioPadGetInfo(&pi);
+                if (!g_xmb_open && pi.status[0]) {
+                    ioPadGetData(0, &pd);
+                    if (pd.len > 0) {
+                        if (pd.BTN_CIRCLE) { g_copy_paused = 0; return 1; }
+                        if (pd.BTN_CROSS && !prev_x) { g_copy_paused = 0; break; }
+                        prev_x = pd.BTN_CROSS ? 1 : 0;
+                    }
+                }
+                gfx_flip_idle();
+            }
+            g_copy_paused = 0;
+            render_copy_modal(&g_last_prog, g_last_prog_ud);
+        }
     }
     return !g_running;
 }
@@ -927,7 +971,21 @@ static void execute_copy_to_dir(const char *target_dir) {
         }
     }
 
-    if (dctx) dctx->active = has_multi_file_folder;
+    if (dctx) {
+        dctx->active = has_multi_file_folder;
+        /* Jika FAT32 fast-scan (total_bytes == 0), ambil estimasi ukuran dari tag nama folder [19,9 GB]
+         * agar progress bar % dan estimasi waktu sisa (ETA) langsung tampil akurat! */
+        if (total_bytes == 0) {
+            uint64_t running_est = 0;
+            for (int g = 0; g < dctx->count; g++) {
+                uint64_t est = parse_size_from_name(dctx->groups[g].label);
+                dctx->groups[g].bytes_before = running_est;
+                dctx->groups[g].total_bytes  = est;
+                running_est += est;
+            }
+            if (running_est > 0) total_bytes = running_est;
+        }
+    }
 
     if (task_count >= alloc_max) {
         snprintf(g_err_modal_msg, sizeof(g_err_modal_msg),

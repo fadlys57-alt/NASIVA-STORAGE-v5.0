@@ -534,7 +534,7 @@ static int collect_dir_recursive(const char *src_path, const char *dst_path,
 #ifdef __lv2ppu__
     /* PS3 LV2 (FAT32 USB & HDD0): hindari sysLv2FsStat() O(N^2) di folder besar!
      * Gunakan dent.d_type langsung (1=dir, 2=file). Untuk file biasa di USB FAT32,
-     * file_size dibaca instan O(1) via sysLv2FsFstat() saat file dibuka untuk copy! */
+     * file_size dibaca instan O(1) via sysLv2FsFStat() saat file dibuka untuk copy! */
     int fast_usb_fat = (strncmp(src_path, "/dev_usb", 8) == 0);
     s32 dfd = -1;
     if (sysLv2FsOpenDir(src_path, &dfd) != 0) return -1;
@@ -830,19 +830,10 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
         int num_parts = (abs_parts >= 2) ? abs_parts : 1;
 
 #ifdef __lv2ppu__
-        /* Untuk semua file > 2 MB, jalankan 4-Slot Async Ring Buffer (USB Read & HDD Write paralel penuh!) */
-        int use_async = (ring_ok && task->file_size > chunk_sz);
+        int use_async = 0;
         AsyncWriteCtx wctx;
         sys_ppu_thread_t wtid = 0;
         int slot = 0;
-        if (use_async) {
-            memset(&wctx, 0, sizeof(wctx));
-            wctx.f_out = &f_out;
-            for (int r = 0; r < RING_SLOTS; r++) wctx.buf[r] = ring[r];
-            if (sysThreadCreate(&wtid, copy_writer_thread, &wctx, 900, 32 * 1024, THREAD_JOINABLE, "nasiva_wr") != 0) {
-                use_async = 0;
-            }
-        }
 #endif
 
         for (int p = 0; p < num_parts; p++) {
@@ -861,6 +852,15 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
             if (prog.current_file_size == 0 && !f_in.use_ntfs && f_in.fd >= 0) {
                 sysFSStat fst;
                 if (sysLv2FsFStat((s32)f_in.fd, &fst) == 0) prog.current_file_size = (uint64_t)fst.st_size;
+            }
+            /* Aktifkan 4-Slot Async Ring Buffer untuk SEMUA file > 2 MB (termasuk file besar di folder FAT32!) */
+            if (!use_async && ring_ok && prog.current_file_size > chunk_sz) {
+                memset(&wctx, 0, sizeof(wctx));
+                wctx.f_out = &f_out;
+                for (int r = 0; r < RING_SLOTS; r++) wctx.buf[r] = ring[r];
+                if (sysThreadCreate(&wtid, copy_writer_thread, &wctx, 900, 32 * 1024, THREAD_JOINABLE, "nasiva_wr") == 0) {
+                    use_async = 1;
+                }
             }
 #endif
 
@@ -902,10 +902,24 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
                     prog.speed_mbps = bps / (1024.0 * 1024.0);
                     if (bps > 1.0 && prog.total_bytes > prog.total_copied) {
                         prog.eta_seconds = (uint32_t)((double)(prog.total_bytes - prog.total_copied) / bps);
+                    } else if (prog.total_bytes == 0 && prog.current_index > 1 && task_count > prog.current_index) {
+                        double sec_per_file = elapsed / (double)prog.current_index;
+                        prog.eta_seconds = (uint32_t)(sec_per_file * (double)(task_count - prog.current_index));
                     } else {
                         prog.eta_seconds = 0;
                     }
-                    if (check_cancel && check_cancel(userdata)) { prog.cancelled = 1; result = 1; break; }
+                    if (check_cancel) {
+                        double t_p0 = get_time_sec();
+                        int cancelled = check_cancel(userdata);
+                        double t_p1 = get_time_sec();
+                        if ((t_p1 - t_p0) > 0.5) {
+                            double pdur = t_p1 - t_p0;
+                            batch_start += pdur;
+                            file_start  += pdur;
+                            now          = t_p1;
+                        }
+                        if (cancelled) { prog.cancelled = 1; result = 1; break; }
+                    }
                     if (on_progress) on_progress(&prog, userdata);
                     last_ui_time = now;
                 }
