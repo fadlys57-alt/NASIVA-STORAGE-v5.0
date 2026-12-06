@@ -65,7 +65,12 @@ typedef struct {
     int      start_task;   /* 1-based task index awal */
     int      end_task;     /* 1-based task index akhir */
     uint64_t bytes_before; /* akumulasi byte antrean sebelum game ini */
-    uint64_t total_bytes;  /* total byte game ini */
+    uint64_t total_bytes;  /* total byte game ini (estimasi/scan) */
+    uint64_t actual_bytes; /* byte riil yang tersalin untuk game ini */
+    uint32_t actual_sec;   /* waktu riil (detik) untuk game ini */
+    uint64_t start_bytes;  /* total_copied saat game ini mulai */
+    uint64_t start_ms;     /* timestamp ms saat game ini mulai */
+    int      started;
     int      file_count;
 } GameGroup;
 
@@ -73,6 +78,7 @@ typedef struct {
     GameGroup groups[MAX_COPY_SUMMARY];
     int       count;
     int       active;      /* 1 jika menyalin folder game (tampilkan nama folder game di progress) */
+    int       cur_group;   /* indeks grup yang sedang aktif disalin (-1 jika belum mulai) */
 } CopyDisplayCtx;
 
 /* Antrean PKG untuk Confirm & Auto-Install Multi-Part */
@@ -744,7 +750,7 @@ static void on_delete_progress(int cur_idx, int total_items, const char *name, v
 static void render_copy_modal(const CopyProgress *prog, void *userdata) {
     g_last_prog = *prog;
     g_last_prog_ud = userdata;
-    const CopyDisplayCtx *dctx = (const CopyDisplayCtx *)userdata;
+    CopyDisplayCtx *dctx = (CopyDisplayCtx *)userdata;
     sysUtilCheckCallback();
     draw_main_ui();
     gfx_blend_rect(0, 0, SCREEN_W, SCREEN_H, COL_BLACK, 170);
@@ -763,8 +769,27 @@ static void render_copy_modal(const CopyProgress *prog, void *userdata) {
 
     if (dctx && dctx->active && dctx->count > 0) {
         for (int g = 0; g < dctx->count; g++) {
-            const GameGroup *gr = &dctx->groups[g];
+            GameGroup *gr = &dctx->groups[g];
             if (prog->current_index >= gr->start_task && prog->current_index <= gr->end_task) {
+                uint64_t tnow = now_ms();
+                if (!gr->started) {
+                    /* Tutup catatan game sebelumnya jika berpindah game */
+                    if (dctx->cur_group >= 0 && dctx->cur_group < dctx->count && dctx->cur_group != g) {
+                        GameGroup *prev = &dctx->groups[dctx->cur_group];
+                        if (prog->total_copied >= prev->start_bytes)
+                            prev->actual_bytes = prog->total_copied - prev->start_bytes;
+                        if (tnow >= prev->start_ms)
+                            prev->actual_sec = (uint32_t)((tnow - prev->start_ms) / 1000ULL);
+                    }
+                    gr->started     = 1;
+                    gr->start_bytes = prog->total_copied;
+                    gr->start_ms    = tnow;
+                    dctx->cur_group = g;
+                }
+                if (prog->total_copied >= gr->start_bytes)
+                    gr->actual_bytes = prog->total_copied - gr->start_bytes;
+                if (tnow >= gr->start_ms)
+                    gr->actual_sec = (uint32_t)((tnow - gr->start_ms) / 1000ULL);
                 disp_name = gr->label;
                 int f_in_game = prog->current_index - gr->start_task + 1;
                 snprintf(step_txt, sizeof(step_txt), "Game %d of %d  (File %d / %d)",
@@ -925,6 +950,7 @@ static void execute_copy_to_dir(const char *target_dir) {
 
     /* Catat rentang task per nama folder game agar progress & laporan Copy Selesai tampil nama game */
     CopyDisplayCtx *dctx = (CopyDisplayCtx *)calloc(1, sizeof(CopyDisplayCtx));
+    if (dctx) dctx->cur_group = -1;
     int has_multi_file_folder = 0;
 
     for (int i = 0; i < g_clip_count; i++) {
@@ -1027,18 +1053,31 @@ static void execute_copy_to_dir(const char *target_dir) {
                 }
             }
             if (has_multi_file_folder && dctx && dctx->count > 0) {
-                /* Tampilkan laporan Copy Selesai dengan nama folder gamenya (bukan kode region) */
+                /* Finalisasi grup terakhir menggunakan total_bytes & total_sec aktual */
+                if (dctx->cur_group >= 0 && dctx->cur_group < dctx->count) {
+                    GameGroup *last = &dctx->groups[dctx->cur_group];
+                    if (g_copy_summary.total_bytes >= last->start_bytes)
+                        last->actual_bytes = g_copy_summary.total_bytes - last->start_bytes;
+                    uint64_t tnow = now_ms();
+                    if (last->started && tnow >= last->start_ms)
+                        last->actual_sec = (uint32_t)((tnow - last->start_ms) / 1000ULL);
+                }
                 g_copy_summary.count = dctx->count;
+                uint64_t grand_bytes = g_copy_summary.total_bytes > 0 ? g_copy_summary.total_bytes : total_bytes;
                 for (int g = 0; g < dctx->count; g++) {
                     const GameGroup *gr = &dctx->groups[g];
+                    uint64_t sz = (gr->actual_bytes > 0) ? gr->actual_bytes : gr->total_bytes;
+                    if (sz == 0 && dctx->count == 1) sz = grand_bytes;
                     snprintf(g_copy_summary.items[g].name, 256, "%s", gr->label);
-                    g_copy_summary.items[g].size_bytes = (gr->total_bytes > 0) ? gr->total_bytes : (dctx->count == 1 ? g_copy_summary.total_bytes : 0);
+                    g_copy_summary.items[g].size_bytes   = sz;
                     g_copy_summary.items[g].merged_parts = 0;
                     if (dctx->count == 1) {
                         g_copy_summary.items[g].elapsed_sec = g_copy_summary.total_sec;
-                    } else if (total_bytes > 0) {
+                    } else if (gr->actual_sec > 0) {
+                        g_copy_summary.items[g].elapsed_sec = gr->actual_sec;
+                    } else if (grand_bytes > 0 && sz > 0) {
                         g_copy_summary.items[g].elapsed_sec =
-                            (uint32_t)(((double)gr->total_bytes / (double)total_bytes) * (double)g_copy_summary.total_sec);
+                            (uint32_t)(((double)sz / (double)grand_bytes) * (double)g_copy_summary.total_sec);
                     } else {
                         g_copy_summary.items[g].elapsed_sec = 0;
                     }
