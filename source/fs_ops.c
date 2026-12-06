@@ -860,7 +860,7 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
 #ifdef __lv2ppu__
             if (prog.current_file_size == 0 && !f_in.use_ntfs && f_in.fd >= 0) {
                 sysFSStat fst;
-                if (sysLv2FsFstat((s32)f_in.fd, &fst) == 0) prog.current_file_size = (uint64_t)fst.st_size;
+                if (sysLv2FsFStat((s32)f_in.fd, &fst) == 0) prog.current_file_size = (uint64_t)fst.st_size;
             }
 #endif
 
