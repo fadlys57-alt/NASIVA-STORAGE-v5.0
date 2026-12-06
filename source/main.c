@@ -762,8 +762,6 @@ static void render_copy_modal(const CopyProgress *prog, void *userdata) {
     gfx_text_center(ox + ow / 2, oy + 50, hdr_txt, 32.0f, COL_WHITE, 1);
 
     const char *disp_name = prog->current_name;
-    uint64_t disp_copied  = prog->current_file_copied;
-    uint64_t disp_size    = prog->current_file_size;
     char step_txt[64];
     snprintf(step_txt, sizeof(step_txt), "%d of %d", prog->current_index, prog->total_files);
 
@@ -794,66 +792,57 @@ static void render_copy_modal(const CopyProgress *prog, void *userdata) {
                 int f_in_game = prog->current_index - gr->start_task + 1;
                 snprintf(step_txt, sizeof(step_txt), "Game %d of %d  (File %d / %d)",
                          g + 1, dctx->count, f_in_game, gr->file_count);
-                if (gr->total_bytes > 0) {
-                    disp_size = gr->total_bytes;
-                    if (prog->total_copied >= gr->bytes_before) {
-                        disp_copied = prog->total_copied - gr->bytes_before;
-                        if (disp_copied > disp_size) disp_copied = disp_size;
-                    } else {
-                        disp_copied = 0;
-                    }
-                } else {
-                    disp_copied = prog->current_file_copied;
-                    disp_size   = prog->current_file_size;
-                }
+
                 break;
             }
         }
     }
 
-    gfx_text_center(ox + ow / 2, oy + 80, step_txt, 17.0f, COL_SILVER, 1);
+    gfx_text_center(ox + ow / 2, oy + 78, step_txt, 16.0f, COL_SILVER, 1);
 
     char fn[64]; snprintf(fn, sizeof(fn), "%.54s", disp_name);
-    gfx_text_center(ox + ow / 2, oy + 112, fn, 20.0f, COL_WHITE, 1);
+    gfx_text_center(ox + ow / 2, oy + 108, fn, 20.0f, COL_WHITE, 1);
 
-    /* Tampilkan nama file yang sedang disalin tepat di bawah judul game */
-    char cur_f[80];
-    snprintf(cur_f, sizeof(cur_f), "File: %.56s", prog->current_name);
-    gfx_text_center(ox + ow / 2, oy + 138, cur_f, 15.0f, COL_SILVER, 0);
-
-    int file_pct = (disp_size > 0)
-                   ? calc_percent_u64(disp_copied, disp_size)
-                   : calc_percent_u64((uint64_t)prog->current_index, (uint64_t)(prog->total_files > 0 ? prog->total_files : 1));
-    gfx_progress_bar(ox + 56, oy + 158, ow - 112, 22, file_pct, COL_WHITE);
-
-    char pct_big[16]; snprintf(pct_big, sizeof(pct_big), "%d%%", file_pct);
-    gfx_text_center(ox + ow / 2, oy + 220, pct_big, 36.0f, COL_WHITE, 1);
-
-    char s_fc[32], s_ft[32], eta[32], stats[160];
-    format_bytes_str(disp_copied, s_fc, sizeof(s_fc));
-    format_eta_str(prog->eta_seconds, eta, sizeof(eta));
-    if (disp_size > 0) {
-        format_bytes_str(disp_size, s_ft, sizeof(s_ft));
-        snprintf(stats, sizeof(stats), "%s / %s  |  %.1f MB/s  |  %s", s_fc, s_ft, prog->speed_mbps, eta);
+    /* --- BAR ATAS (Ringkas): Progress PER FILE yang sedang disalin --- */
+    int cur_file_pct = calc_percent_u64(prog->current_file_copied, prog->current_file_size);
+    char s_fc[24], s_ft[24], cur_f[128];
+    format_bytes_str(prog->current_file_copied, s_fc, sizeof(s_fc));
+    format_bytes_str(prog->current_file_size, s_ft, sizeof(s_ft));
+    if (prog->current_file_size > 0) {
+        snprintf(cur_f, sizeof(cur_f), "File: %.40s  (%s / %s  -  %d%%)", prog->current_name, s_fc, s_ft, cur_file_pct);
     } else {
-        snprintf(stats, sizeof(stats), "Disalin: %s  |  %.1f MB/s  |  %s", s_fc, prog->speed_mbps, eta);
+        snprintf(cur_f, sizeof(cur_f), "File: %.48s  (%s)", prog->current_name, s_fc);
     }
-    gfx_text_center(ox + ow / 2, oy + 250, stats, 17.0f, COL_SILVER, 1);
+    gfx_text_center(ox + ow / 2, oy + 136, cur_f, 14.5f, COL_SILVER, 0);
+    gfx_progress_bar(ox + 110, oy + 148, ow - 220, 12, cur_file_pct, COL_SILVER);
 
-    int tot_pct = (prog->total_bytes > 0)
-                  ? calc_percent_u64(prog->total_copied, prog->total_bytes)
-                  : calc_percent_u64((uint64_t)prog->current_index, (uint64_t)(prog->total_files > 0 ? prog->total_files : 1));
-    char s_tc[32], s_tt[32], tot_line[128];
+    /* --- BAR BAWAH (UTAMA & BESAR): Progress TOTAL KESELURUHAN + Estimasi Waktu Sisa --- */
+    int bytes_exceeded = (prog->total_bytes > 0 && prog->total_copied > prog->total_bytes && prog->current_index < prog->total_files);
+    int tot_pct;
+    if (prog->total_bytes > 0 && !bytes_exceeded) {
+        tot_pct = calc_percent_u64(prog->total_copied, prog->total_bytes);
+    } else {
+        tot_pct = calc_percent_u64((uint64_t)prog->current_index, (uint64_t)(prog->total_files > 0 ? prog->total_files : 1));
+    }
+    if (tot_pct >= 100 && prog->current_index < prog->total_files) tot_pct = 99;
+
+    gfx_text_center(ox + ow / 2, oy + 190, "Total Progress Keseluruhan", 16.0f, COL_LIGHT, 1);
+    gfx_progress_bar(ox + 56, oy + 202, ow - 112, 26, tot_pct, COL_WHITE);
+
+    char pct_big[16]; snprintf(pct_big, sizeof(pct_big), "%d%%", tot_pct);
+    gfx_text_center(ox + ow / 2, oy + 270, pct_big, 38.0f, COL_WHITE, 1);
+
+    char s_tc[32], s_tt[32], eta[32], tot_stats[160];
     format_bytes_str(prog->total_copied, s_tc, sizeof(s_tc));
-    if (prog->total_bytes > 0) {
+    format_eta_str(prog->eta_seconds, eta, sizeof(eta));
+    if (prog->total_bytes > 0 && !bytes_exceeded) {
         format_bytes_str(prog->total_bytes, s_tt, sizeof(s_tt));
-        snprintf(tot_line, sizeof(tot_line), "Total Queue: %d%%  (%s / %s)", tot_pct, s_tc, s_tt);
+        snprintf(tot_stats, sizeof(tot_stats), "%s / %s  |  %.1f MB/s  |  %s", s_tc, s_tt, prog->speed_mbps, eta);
     } else {
-        snprintf(tot_line, sizeof(tot_line), "Total Queue: %d%%  (Disalin: %s  |  File %d / %d)",
-                 tot_pct, s_tc, prog->current_index, prog->total_files);
+        snprintf(tot_stats, sizeof(tot_stats), "Disalin: %s (File %d/%d)  |  %.1f MB/s  |  %s",
+                 s_tc, prog->current_index, prog->total_files, prog->speed_mbps, eta);
     }
-    gfx_text_center(ox + ow / 2, oy + 294, tot_line, 16.0f, COL_LIGHT, 1);
-    gfx_progress_bar(ox + 120, oy + 310, ow - 240, 14, tot_pct, COL_SILVER);
+    gfx_text_center(ox + ow / 2, oy + 304, tot_stats, 17.5f, COL_SILVER, 1);
 
     /* Tombol (X) Pause / Lanjut  dan  (O) Cancel */
     gfx_ps_btn(ox + ow / 2 - 140, oy + 378, 13, PS_BTN_CROSS, COL_WHITE, COL_BLACK);
@@ -1005,17 +994,24 @@ static void execute_copy_to_dir(const char *target_dir) {
 
     if (dctx) {
         dctx->active = has_multi_file_folder;
-        /* Jika FAT32 fast-scan (total_bytes == 0), ambil estimasi ukuran dari tag nama folder [19,9 GB]
-         * agar progress bar % dan estimasi waktu sisa (ETA) langsung tampil akurat! */
-        if (total_bytes == 0) {
-            uint64_t running_est = 0;
-            for (int g = 0; g < dctx->count; g++) {
-                uint64_t est = parse_size_from_name(dctx->groups[g].label);
-                dctx->groups[g].bytes_before = running_est;
-                dctx->groups[g].total_bytes  = est;
-                running_est += est;
+        /* Periksa PER GAME: di mode FAT32 fast-scan, file non-split bernilai 0 sementara file split (.66600)
+         * tetap dihitung sehingga total_bytes tidak 0 tapi jauh lebih kecil dari total asli semua game.
+         * Gunakan tag ukuran di nama folder [6,04 GB] jika lebih besar dari angka scan parsial, lalu jumlahkan SEMUA game! */
+        uint64_t running_est = 0;
+        int adjusted = 0;
+        for (int g = 0; g < dctx->count; g++) {
+            uint64_t cur_sz = dctx->groups[g].total_bytes;
+            uint64_t tag_sz = parse_size_from_name(dctx->groups[g].label);
+            if (tag_sz > cur_sz) {
+                cur_sz = tag_sz;
+                adjusted = 1;
             }
-            if (running_est > 0) total_bytes = running_est;
+            dctx->groups[g].bytes_before = running_est;
+            dctx->groups[g].total_bytes  = cur_sz;
+            running_est += cur_sz;
+        }
+        if (adjusted && running_est > total_bytes) {
+            total_bytes = running_est;
         }
     }
 
