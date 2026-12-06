@@ -112,17 +112,24 @@ int is_split_iso_cont(const char *path) {
     return 0;
 }
 
-static int is_split_cont_with_first(const char *path) {
+static int is_split_cont_with_first(const char *path, int allow_numeric_split) {
     if (!is_split_iso_cont(path)) return 0;
     const char *dot = strrchr(path, '.');
     if (!dot) return 0;
+    const char *ext = dot + 1;
+    size_t elen = strlen(ext);
+    int is_666 = (elen == 5 && strncmp(ext, "666", 3) == 0);
+    /* Di dalam folder game FAT32 (/dev_hdd0/game), hanya file .666xx (PS3Splitter/OpenSplit)
+     * atau *.iso.x yang merupakan split part; file aset biasa seperti map.1 / sound.02 JANGAN di-stat! */
+    if (!is_666 && !allow_numeric_split) {
+        size_t blen = (size_t)(dot - path);
+        if (blen < 4 || strncasecmp(dot - 4, ".iso", 4) != 0) return 0;
+    }
     size_t base_len = (size_t)(dot - path);
     if (base_len >= MAX_PATH_LEN - 8) return 0;
     char first_path[MAX_PATH_LEN];
     memcpy(first_path, path, base_len);
-    const char *ext = dot + 1;
-    size_t elen = strlen(ext);
-    if (elen == 5 && strncmp(ext, "666", 3) == 0) {
+    if (is_666) {
         strcpy(first_path + base_len, ".66600");
     } else if (elen == 2) {
         strcpy(first_path + base_len, ".00");
@@ -522,7 +529,7 @@ static int collect_dir_recursive(const char *src_path, const char *dst_path,
             if (S_ISDIR(cst.st_mode)) {
                 collect_dir_recursive(next_src, next_dst, tasks, task_count, max_tasks, total_bytes_out);
             } else {
-                if (is_split_cont_with_first(next_src)) continue;
+                if (is_split_cont_with_first(next_src, strstr(dst_path, "/PS3ISO") != NULL)) continue;
                 add_file_task(next_src, next_dst, (uint64_t)cst.st_size, tasks, task_count, max_tasks, total_bytes_out);
             }
         }
@@ -547,7 +554,7 @@ static int collect_dir_recursive(const char *src_path, const char *dst_path,
         if (dent.d_type == 1) {
             collect_dir_recursive(next_src, next_dst, tasks, task_count, max_tasks, total_bytes_out);
         } else if (dent.d_type == 2 && fast_usb_fat) {
-            if (is_split_cont_with_first(next_src)) continue;
+            if (is_split_cont_with_first(next_src, strstr(dst_path, "/PS3ISO") != NULL)) continue;
             add_file_task(next_src, next_dst, 0, tasks, task_count, max_tasks, total_bytes_out);
         } else {
             uint64_t sz = 0; int isd = 0;
@@ -555,7 +562,7 @@ static int collect_dir_recursive(const char *src_path, const char *dst_path,
             if (isd) {
                 collect_dir_recursive(next_src, next_dst, tasks, task_count, max_tasks, total_bytes_out);
             } else {
-                if (is_split_cont_with_first(next_src)) continue;
+                if (is_split_cont_with_first(next_src, strstr(dst_path, "/PS3ISO") != NULL)) continue;
                 add_file_task(next_src, next_dst, sz, tasks, task_count, max_tasks, total_bytes_out);
             }
         }
@@ -576,7 +583,7 @@ static int collect_dir_recursive(const char *src_path, const char *dst_path,
         if (isd) {
             collect_dir_recursive(next_src, next_dst, tasks, task_count, max_tasks, total_bytes_out);
         } else {
-            if (is_split_cont_with_first(next_src)) continue;
+            if (is_split_cont_with_first(next_src, strstr(dst_path, "/PS3ISO") != NULL)) continue;
             add_file_task(next_src, next_dst, sz, tasks, task_count, max_tasks, total_bytes_out);
         }
     }

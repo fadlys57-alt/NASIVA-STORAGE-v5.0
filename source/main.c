@@ -321,7 +321,7 @@ static void draw_main_ui(void) {
     int right_edge = SCREEN_W - PAD_X;
     gfx_text_right(right_edge, PAD_Y + 25, clk, 26.0f, COL_WHITE, 1);
     gfx_rounded_rect(right_edge - 296, PAD_Y + 2, 198, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
-    gfx_text_center(right_edge - 197, PAD_Y + 21, "NASIVA STORAGE v5.8", 13.0f, COL_WHITE, 1);
+    gfx_text_center(right_edge - 197, PAD_Y + 21, "NASIVA STORAGE v5.9", 13.0f, COL_WHITE, 1);
 
     /* Baris 1 Header (realtime): CPU, RSX, FAN %, Play Time */
     uint32_t up_sec = (g_start_ms > 0) ? (uint32_t)((now_ms() - g_start_ms) / 1000ULL) : 0;
@@ -954,6 +954,12 @@ static void execute_copy_to_dir(const char *target_dir) {
     int has_multi_file_folder = 0;
 
     for (int i = 0; i < g_clip_count; i++) {
+        if (g_clip_count > 1) {
+            char psub[64];
+            snprintf(psub, sizeof(psub), "Memindai antrean %d dari %d...", i + 1, g_clip_count);
+            const char *plbl = g_clip_labels[i][0] ? g_clip_labels[i] : g_clip_names[i];
+            show_busy_modal("Preparing Copy...", psub, plbl, ((i + 1) * 100) / g_clip_count);
+        }
         /* Hindari duplikasi jika user menandai .iso.0 sekaligus .iso.1 */
         if (is_split_iso_cont(g_clip_paths[i])) {
             int skip = 0;
