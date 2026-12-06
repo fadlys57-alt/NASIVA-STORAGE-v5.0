@@ -33,6 +33,7 @@ static volatile int g_running = 1;
 static volatile int g_xmb_open = 0;
 static volatile int g_need_redraw = 0;
 static volatile int g_copy_paused = 0;
+static uint64_t g_copy_batch_start_ms = 0;
 static CopyProgress g_last_prog;
 static void        *g_last_prog_ud = NULL;
 static Ps3SysInfo   g_sysinfo;
@@ -834,7 +835,15 @@ static void render_copy_modal(const CopyProgress *prog, void *userdata) {
 
     char s_tc[32], s_tt[32], eta[32], tot_stats[160];
     format_bytes_str(prog->total_copied, s_tc, sizeof(s_tc));
-    format_eta_str(prog->eta_seconds, eta, sizeof(eta));
+    uint32_t disp_eta = prog->eta_seconds;
+    if (disp_eta == 0 && prog->current_index > 1 && prog->current_index < prog->total_files && g_copy_batch_start_ms > 0) {
+        uint64_t tnow = now_ms();
+        if (tnow > g_copy_batch_start_ms + 1000ULL) {
+            double el = (double)(tnow - g_copy_batch_start_ms) / 1000.0;
+            disp_eta = (uint32_t)((el / (double)prog->current_index) * (double)(prog->total_files - prog->current_index));
+        }
+    }
+    format_eta_str(disp_eta, eta, sizeof(eta));
     if (prog->total_bytes > 0 && !bytes_exceeded) {
         format_bytes_str(prog->total_bytes, s_tt, sizeof(s_tt));
         snprintf(tot_stats, sizeof(tot_stats), "%s / %s  |  %.1f MB/s  |  %s", s_tc, s_tt, prog->speed_mbps, eta);
@@ -855,7 +864,6 @@ static void render_copy_modal(const CopyProgress *prog, void *userdata) {
 }
 
 static int check_pad_cancel(void *userdata) {
-    (void)userdata;
     padInfo pi; padData pd;
     memset(&pi, 0, sizeof(pi));
     memset(&pd, 0, sizeof(pd));
@@ -865,6 +873,7 @@ static int check_pad_cancel(void *userdata) {
         if (pd.len > 0 && pd.BTN_CIRCLE) return 1;
         if (pd.len > 0 && pd.BTN_CROSS) {
             /* Masuk mode PAUSE: tahan proses copy dengan aman sampai user tekan X lagi (Lanjut) atau O (Cancel) */
+            uint64_t pause_t0 = now_ms();
             g_copy_paused = 1;
             render_copy_modal(&g_last_prog, g_last_prog_ud);
             /* Tunggu tombol X dilepas dulu */
@@ -883,6 +892,16 @@ static int check_pad_cancel(void *userdata) {
                     }
                 }
                 gfx_flip_idle();
+            }
+            uint64_t pause_t1 = now_ms();
+            if (pause_t1 > pause_t0) {
+                uint64_t pdur = pause_t1 - pause_t0;
+                if (g_copy_batch_start_ms > 0) g_copy_batch_start_ms += pdur;
+                CopyDisplayCtx *dctx_p = (CopyDisplayCtx *)userdata;
+                if (dctx_p && dctx_p->cur_group >= 0 && dctx_p->cur_group < dctx_p->count) {
+                    if (dctx_p->groups[dctx_p->cur_group].started)
+                        dctx_p->groups[dctx_p->cur_group].start_ms += pdur;
+                }
             }
             g_copy_paused = 0;
             render_copy_modal(&g_last_prog, g_last_prog_ud);
@@ -1046,6 +1065,7 @@ static void execute_copy_to_dir(const char *target_dir) {
 
     if (task_count > 0) {
         char err[256] = "";
+        g_copy_batch_start_ms = now_ms();
         int rc = fs_execute_copy_queue(tasks, task_count, total_bytes, render_copy_modal, check_pad_cancel, dctx, &g_copy_summary, err, sizeof(err));
         if (rc == 0) {
             if (g_clip_is_cut) {
