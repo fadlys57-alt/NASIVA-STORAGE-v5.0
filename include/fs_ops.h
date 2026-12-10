@@ -76,6 +76,7 @@ const char *fs_get_ntfs_name(int index);
 
 int  fs_list_dir(const char *path, FileEntry *entries, int max_entries);
 int  fs_mkdir_p(const char *path);
+int  fs_count_tree_items(const char *path);
 int  fs_delete_recursive(const char *path);
 int  fs_delete_recursive_cb(const char *path, int *done_cnt, int total_est,
                             DeleteProgressCallback on_del, void *userdata);

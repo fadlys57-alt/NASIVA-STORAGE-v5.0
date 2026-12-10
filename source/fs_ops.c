@@ -391,18 +391,82 @@ int fs_mkdir_p(const char *path) {
     return 0;
 }
 
+int fs_count_tree_items(const char *path) {
+#ifdef USE_NTFS
+    if (is_ntfs_path(path)) {
+        char npath[MAX_PATH_LEN]; ntfs_norm(path, npath, sizeof(npath));
+        struct stat st;
+        if (ps3ntfs_stat(npath, &st) != 0) return 0;
+        if (!S_ISDIR(st.st_mode)) return 1;
+        DIR_ITER *pdir = ps3ntfs_diropen(npath);
+        if (!pdir) return 1;
+        int total = 1;
+        char fname[256]; struct stat cst;
+        while (ps3ntfs_dirnext(pdir, fname, &cst) == 0) {
+            if (strcmp(fname, ".") == 0 || strcmp(fname, "..") == 0) continue;
+            if (S_ISDIR(cst.st_mode)) {
+                char child[MAX_PATH_LEN]; join_path(npath, fname, child, sizeof(child));
+                total += fs_count_tree_items(child);
+            } else {
+                total++;
+            }
+        }
+        ps3ntfs_dirclose(pdir);
+        return total;
+    }
+#endif
+#ifdef __lv2ppu__
+    s32 dfd = -1;
+    if (sysLv2FsOpenDir(path, &dfd) != 0) {
+        return fs_path_exists(path) ? 1 : 0;
+    }
+    int total = 1;
+    sysFSDirent dent; u64 nread = 0;
+    while (sysLv2FsReadDir(dfd, &dent, &nread) == 0 && nread > 0) {
+        if (strcmp(dent.d_name, ".") == 0 || strcmp(dent.d_name, "..") == 0) continue;
+        if (dent.d_type == 1) {
+            char child[MAX_PATH_LEN]; join_path(path, dent.d_name, child, sizeof(child));
+            total += fs_count_tree_items(child);
+        } else {
+            total++;
+        }
+    }
+    sysLv2FsCloseDir(dfd);
+    return total;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    if (!S_ISDIR(st.st_mode)) return 1;
+    DIR *dir = opendir(path);
+    if (!dir) return 1;
+    int total = 1;
+    struct dirent *dent = NULL;
+    while ((dent = readdir(dir)) != NULL) {
+        if (strcmp(dent->d_name, ".") == 0 || strcmp(dent->d_name, "..") == 0) continue;
+        char child[MAX_PATH_LEN]; join_path(path, dent->d_name, child, sizeof(child));
+        total += fs_count_tree_items(child);
+    }
+    closedir(dir);
+    return total;
+#endif
+}
+
 int fs_delete_recursive_cb(const char *path, int *done_cnt, int total_est,
                            DeleteProgressCallback on_del, void *userdata) {
     const char *sl = strrchr(path, '/');
     const char *base = sl ? (sl + 1) : path;
-    if (on_del) on_del(done_cnt ? (*done_cnt + 1) : 1, total_est, base, userdata);
 
 #ifdef USE_NTFS
     if (is_ntfs_path(path)) {
         char npath[MAX_PATH_LEN]; ntfs_norm(path, npath, sizeof(npath));
         struct stat st;
         if (ps3ntfs_stat(npath, &st) != 0) return -1;
-        if (!S_ISDIR(st.st_mode)) { int r = ps3ntfs_unlink(npath); if (done_cnt) (*done_cnt)++; return r; }
+        if (!S_ISDIR(st.st_mode)) {
+            int r = ps3ntfs_unlink(npath);
+            int cur = done_cnt ? ++(*done_cnt) : 1;
+            if (on_del) on_del(cur, total_est, base, userdata);
+            return r;
+        }
         DIR_ITER *pdir = ps3ntfs_diropen(npath);
         if (!pdir) return -1;
         char fname[256]; struct stat cst;
@@ -412,28 +476,47 @@ int fs_delete_recursive_cb(const char *path, int *done_cnt, int total_est,
             fs_delete_recursive_cb(child, done_cnt, total_est, on_del, userdata);
         }
         ps3ntfs_dirclose(pdir);
-        int r = ps3ntfs_unlink(npath); if (done_cnt) (*done_cnt)++; return r;
+        int r = ps3ntfs_unlink(npath);
+        int cur = done_cnt ? ++(*done_cnt) : 1;
+        if (on_del) on_del(cur, total_est, base, userdata);
+        return r;
     }
 #endif
 
 #ifdef __lv2ppu__
-    sysFSStat st;
-    if (sysLv2FsStat(path, &st) != 0) return -1;
-    if (!S_ISDIR(st.st_mode)) { int r = sysLv2FsUnlink(path); if (done_cnt) (*done_cnt)++; return r; }
     s32 dfd = -1;
-    if (sysLv2FsOpenDir(path, &dfd) != 0) return -1;
+    if (sysLv2FsOpenDir(path, &dfd) != 0) {
+        int r = sysLv2FsUnlink(path);
+        int cur = done_cnt ? ++(*done_cnt) : 1;
+        if (on_del) on_del(cur, total_est, base, userdata);
+        return r;
+    }
     sysFSDirent dent; u64 nread = 0;
     while (sysLv2FsReadDir(dfd, &dent, &nread) == 0 && nread > 0) {
         if (strcmp(dent.d_name, ".") == 0 || strcmp(dent.d_name, "..") == 0) continue;
         char child[MAX_PATH_LEN]; join_path(path, dent.d_name, child, sizeof(child));
-        fs_delete_recursive_cb(child, done_cnt, total_est, on_del, userdata);
+        if (dent.d_type == 1) {
+            fs_delete_recursive_cb(child, done_cnt, total_est, on_del, userdata);
+        } else {
+            sysLv2FsUnlink(child);
+            int cur = done_cnt ? ++(*done_cnt) : 1;
+            if (on_del) on_del(cur, total_est, dent.d_name, userdata);
+        }
     }
     sysLv2FsCloseDir(dfd);
-    int r = sysLv2FsRmdir(path); if (done_cnt) (*done_cnt)++; return r;
+    int r = sysLv2FsRmdir(path);
+    int cur = done_cnt ? ++(*done_cnt) : 1;
+    if (on_del) on_del(cur, total_est, base, userdata);
+    return r;
 #else
     struct stat st;
     if (stat(path, &st) != 0) return -1;
-    if (!S_ISDIR(st.st_mode)) { int r = unlink(path); if (done_cnt) (*done_cnt)++; return r; }
+    if (!S_ISDIR(st.st_mode)) {
+        int r = unlink(path);
+        int cur = done_cnt ? ++(*done_cnt) : 1;
+        if (on_del) on_del(cur, total_est, base, userdata);
+        return r;
+    }
     DIR *dir = opendir(path);
     if (!dir) return -1;
     struct dirent *dent = NULL;
@@ -443,7 +526,10 @@ int fs_delete_recursive_cb(const char *path, int *done_cnt, int total_est,
         fs_delete_recursive_cb(child, done_cnt, total_est, on_del, userdata);
     }
     closedir(dir);
-    int r = rmdir(path); if (done_cnt) (*done_cnt)++; return r;
+    int r = rmdir(path);
+    int cur = done_cnt ? ++(*done_cnt) : 1;
+    if (on_del) on_del(cur, total_est, base, userdata);
+    return r;
 #endif
 }
 

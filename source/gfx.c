@@ -35,16 +35,19 @@ static int       g_cur_buf = 0;
 static uint32_t  g_fb_w = SCREEN_W;
 static uint32_t  g_fb_h = SCREEN_H;
 static uint32_t  g_pitch = SCREEN_W * 4;
-static int       g_off_x = 0;
-static int       g_off_y = 0;
+static int       g_needs_scale = 0;
 
 /*
- * FIX UTAMA DELAY / BERAT (100x LEBIH CEPAT!):
- * Semua gambar & teks dirender ke RAM CPU ter-cache (g_backbuf),
- * lalu disalin 1x ke RSX VRAM saat gfx_flip(). Tidak pernah membaca RSX VRAM!
+ * FIX UTAMA DELAY / BERAT + MULTI-RESOLUSI (480p / 576p / 720p / 1080p):
+ * Semua gambar & teks dirender ke kanvas virtual 1280x720 di RAM CPU ter-cache (g_backbuf).
+ * Saat gfx_flip(), jika TV 720p langsung memcpy; jika 1080p/480p/576p otomatis di-scale penuh
+ * layar (bilinear SWAR cepat) agar tidak kecil di 1080p dan tidak terpotong di 480p/576p!
  */
-static uint32_t *g_backbuf  = NULL;
-static uint32_t *g_bg_cache = NULL;
+static uint32_t *g_backbuf   = NULL;
+static uint32_t *g_bg_cache  = NULL;
+static uint32_t *g_scale_buf = NULL;
+static uint16_t *g_sx0 = NULL, *g_sx1 = NULL, *g_wx = NULL;
+static uint16_t *g_sy0 = NULL, *g_sy1 = NULL, *g_wy = NULL;
 
 #ifdef USE_STB_TRUETYPE
 static unsigned char *g_ttf_buf[2] = {NULL, NULL};
@@ -103,13 +106,83 @@ static inline void blend_px(uint32_t *dst, uint32_t src, uint8_t a) {
     *dst = 0xFF000000U | (r << 16) | (g << 8) | b;
 }
 
-static void build_bg_cache(void) {
-    g_bg_cache = (uint32_t *)memalign(64, g_fb_w * g_fb_h * 4);
-    if (!g_bg_cache) return;
+static inline uint32_t lerp_px_fast(uint32_t c0, uint32_t c1, uint32_t w) {
+    if (w == 0) return c0;
+    if (w >= 256U) return c1;
+    uint32_t iw = 256U - w;
+    uint32_t rb = (((c0 & 0x00FF00FFU) * iw + (c1 & 0x00FF00FFU) * w) >> 8) & 0x00FF00FFU;
+    uint32_t g  = (((c0 & 0x0000FF00U) * iw + (c1 & 0x0000FF00U) * w) >> 8) & 0x0000FF00U;
+    return 0xFF000000U | rb | g;
+}
+
+static int init_scaler_lut(void) {
+    g_scale_buf = (uint32_t *)memalign(64, g_fb_h * g_pitch);
+    g_sx0 = (uint16_t *)malloc(g_fb_w * sizeof(uint16_t));
+    g_sx1 = (uint16_t *)malloc(g_fb_w * sizeof(uint16_t));
+    g_wx  = (uint16_t *)malloc(g_fb_w * sizeof(uint16_t));
+    g_sy0 = (uint16_t *)malloc(g_fb_h * sizeof(uint16_t));
+    g_sy1 = (uint16_t *)malloc(g_fb_h * sizeof(uint16_t));
+    g_wy  = (uint16_t *)malloc(g_fb_h * sizeof(uint16_t));
+    if (!g_scale_buf || !g_sx0 || !g_sx1 || !g_wx || !g_sy0 || !g_sy1 || !g_wy) return -1;
+
+    for (uint32_t x = 0; x < g_fb_w; x++) {
+        double fx = ((double)x + 0.5) * ((double)SCREEN_W / (double)g_fb_w) - 0.5;
+        if (fx < 0.0) fx = 0.0;
+        if (fx > (double)(SCREEN_W - 1)) fx = (double)(SCREEN_W - 1);
+        int ix = (int)fx;
+        int ix1 = (ix + 1 < SCREEN_W) ? (ix + 1) : (SCREEN_W - 1);
+        int w = (int)((fx - (double)ix) * 256.0 + 0.5);
+        if (w < 0) w = 0;
+        if (w > 256) w = 256;
+        g_sx0[x] = (uint16_t)ix;
+        g_sx1[x] = (uint16_t)ix1;
+        g_wx[x]  = (uint16_t)w;
+    }
     for (uint32_t y = 0; y < g_fb_h; y++) {
-        uint32_t col = lerp_col(COL_BG_TOP, COL_BG_BOT, (int)y, (int)(g_fb_h > 1 ? g_fb_h - 1 : 1));
-        uint32_t *row = g_bg_cache + y * g_fb_w;
-        for (uint32_t x = 0; x < g_fb_w; x++) row[x] = col;
+        double fy = ((double)y + 0.5) * ((double)SCREEN_H / (double)g_fb_h) - 0.5;
+        if (fy < 0.0) fy = 0.0;
+        if (fy > (double)(SCREEN_H - 1)) fy = (double)(SCREEN_H - 1);
+        int iy = (int)fy;
+        int iy1 = (iy + 1 < SCREEN_H) ? (iy + 1) : (SCREEN_H - 1);
+        int w = (int)((fy - (double)iy) * 256.0 + 0.5);
+        if (w < 0) w = 0;
+        if (w > 256) w = 256;
+        g_sy0[y] = (uint16_t)iy;
+        g_sy1[y] = (uint16_t)iy1;
+        g_wy[y]  = (uint16_t)w;
+    }
+    return 0;
+}
+
+static void scale_backbuf_to_stage(void) {
+    if (!g_scale_buf) return;
+    for (uint32_t y = 0; y < g_fb_h; y++) {
+        const uint32_t *row0 = g_backbuf + (uint32_t)g_sy0[y] * SCREEN_W;
+        const uint32_t *row1 = g_backbuf + (uint32_t)g_sy1[y] * SCREEN_W;
+        uint32_t *dst = g_scale_buf + y * g_fb_w;
+        uint32_t wy = g_wy[y];
+        if (wy == 0) {
+            for (uint32_t x = 0; x < g_fb_w; x++) {
+                dst[x] = lerp_px_fast(row0[g_sx0[x]], row0[g_sx1[x]], g_wx[x]);
+            }
+        } else {
+            for (uint32_t x = 0; x < g_fb_w; x++) {
+                uint32_t ix0 = g_sx0[x], ix1 = g_sx1[x], wx = g_wx[x];
+                uint32_t top = lerp_px_fast(row0[ix0], row0[ix1], wx);
+                uint32_t bot = lerp_px_fast(row1[ix0], row1[ix1], wx);
+                dst[x] = lerp_px_fast(top, bot, wy);
+            }
+        }
+    }
+}
+
+static void build_bg_cache(void) {
+    g_bg_cache = (uint32_t *)memalign(64, SCREEN_W * SCREEN_H * 4);
+    if (!g_bg_cache) return;
+    for (int y = 0; y < SCREEN_H; y++) {
+        uint32_t col = lerp_col(COL_BG_TOP, COL_BG_BOT, y, SCREEN_H - 1);
+        uint32_t *row = g_bg_cache + y * SCREEN_W;
+        for (int x = 0; x < SCREEN_W; x++) row[x] = col;
     }
 }
 
@@ -128,8 +201,7 @@ int gfx_init(void) {
     g_fb_w  = (res.width  > 0) ? res.width  : SCREEN_W;
     g_fb_h  = (res.height > 0) ? res.height : SCREEN_H;
     g_pitch = g_fb_w * 4;
-    g_off_x = (g_fb_w > SCREEN_W) ? (int)(g_fb_w - SCREEN_W) / 2 : 0;
-    g_off_y = (g_fb_h > SCREEN_H) ? (int)(g_fb_h - SCREEN_H) / 2 : 0;
+    g_needs_scale = (g_fb_w != SCREEN_W || g_fb_h != SCREEN_H) ? 1 : 0;
 
     videoConfiguration vconfig;
     memset(&vconfig, 0, sizeof(vconfig));
@@ -150,8 +222,9 @@ int gfx_init(void) {
         gcmSetDisplayBuffer(i, g_fb_offset[i], g_pitch, g_fb_w, g_fb_h);
     }
 
-    g_backbuf = (uint32_t *)memalign(64, g_fb_h * g_pitch);
+    g_backbuf = (uint32_t *)memalign(64, SCREEN_W * SCREEN_H * 4);
     if (!g_backbuf) return -4;
+    if (g_needs_scale && init_scaler_lut() != 0) return -5;
     build_bg_cache();
 
     gcmResetFlipStatus();
@@ -183,6 +256,13 @@ void gfx_load_fonts(const char *regular_path, const char *bold_path) {
 }
 
 void gfx_shutdown(void) {
+    if (g_scale_buf) { free(g_scale_buf); g_scale_buf = NULL; }
+    if (g_sx0) { free(g_sx0); g_sx0 = NULL; }
+    if (g_sx1) { free(g_sx1); g_sx1 = NULL; }
+    if (g_wx)  { free(g_wx);  g_wx  = NULL; }
+    if (g_sy0) { free(g_sy0); g_sy0 = NULL; }
+    if (g_sy1) { free(g_sy1); g_sy1 = NULL; }
+    if (g_wy)  { free(g_wy);  g_wy  = NULL; }
     if (g_bg_cache) { free(g_bg_cache); g_bg_cache = NULL; }
     if (g_backbuf)  { free(g_backbuf);  g_backbuf  = NULL; }
     if (g_ctx) { gcmSetWaitFlip(g_ctx); rsxFinish(g_ctx, 1); }
@@ -190,30 +270,28 @@ void gfx_shutdown(void) {
 
 void gfx_draw_bg(void) {
     if (g_bg_cache) {
-        memcpy(g_backbuf, g_bg_cache, g_fb_w * g_fb_h * 4);
+        memcpy(g_backbuf, g_bg_cache, SCREEN_W * SCREEN_H * 4);
     } else {
-        memset(g_backbuf, 0x0C, g_fb_w * g_fb_h * 4);
+        memset(g_backbuf, 0x0C, SCREEN_W * SCREEN_H * 4);
     }
 }
 
 void gfx_rect(int x, int y, int w, int h, uint32_t color) {
-    x += g_off_x; y += g_off_y;
     int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
-    int x1 = (x + w) > (int)g_fb_w ? (int)g_fb_w : (x + w);
-    int y1 = (y + h) > (int)g_fb_h ? (int)g_fb_h : (y + h);
+    int x1 = (x + w) > SCREEN_W ? SCREEN_W : (x + w);
+    int y1 = (y + h) > SCREEN_H ? SCREEN_H : (y + h);
     for (int row = y0; row < y1; row++) {
-        uint32_t *line = g_backbuf + row * g_fb_w;
+        uint32_t *line = g_backbuf + row * SCREEN_W;
         for (int col = x0; col < x1; col++) line[col] = color;
     }
 }
 
 void gfx_blend_rect(int x, int y, int w, int h, uint32_t color, uint8_t alpha) {
-    x += g_off_x; y += g_off_y;
     int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
-    int x1 = (x + w) > (int)g_fb_w ? (int)g_fb_w : (x + w);
-    int y1 = (y + h) > (int)g_fb_h ? (int)g_fb_h : (y + h);
+    int x1 = (x + w) > SCREEN_W ? SCREEN_W : (x + w);
+    int y1 = (y + h) > SCREEN_H ? SCREEN_H : (y + h);
     for (int row = y0; row < y1; row++) {
-        uint32_t *line = g_backbuf + row * g_fb_w;
+        uint32_t *line = g_backbuf + row * SCREEN_W;
         for (int col = x0; col < x1; col++) blend_px(&line[col], color, alpha);
     }
 }
@@ -229,18 +307,18 @@ void gfx_rounded_rect(int x, int y, int w, int h, int r, uint32_t fill, uint32_t
     int ir2 = ir > 0 ? ir * ir : 0;
 
     for (int dy = 0; dy < h; dy++) {
-        int py = y + dy + g_off_y;
-        if (py < 0 || py >= (int)g_fb_h) continue;
-        uint32_t *line = g_backbuf + py * g_fb_w;
+        int py = y + dy;
+        if (py < 0 || py >= SCREEN_H) continue;
+        uint32_t *line = g_backbuf + py * SCREEN_W;
 
         /* Jalur cepat untuk baris tengah (tanpa cek sudut) */
         if (dy >= r && dy < h - r) {
-            int sx = x + g_off_x;
-            int ex = x + w + g_off_x;
+            int sx = x;
+            int ex = x + w;
             if (sx < 0) sx = 0;
-            if (ex > (int)g_fb_w) ex = (int)g_fb_w;
+            if (ex > SCREEN_W) ex = SCREEN_W;
             for (int px = sx; px < ex; px++) {
-                int dx = px - (x + g_off_x);
+                int dx = px - x;
                 if (border_w > 0 && (dx < border_w || dx >= w - border_w)) {
                     if (bdr_a == 255) line[px] = border; else blend_px(&line[px], border, bdr_a);
                 } else {
@@ -251,8 +329,8 @@ void gfx_rounded_rect(int x, int y, int w, int h, int r, uint32_t fill, uint32_t
         }
 
         for (int dx = 0; dx < w; dx++) {
-            int px = x + dx + g_off_x;
-            if (px < 0 || px >= (int)g_fb_w) continue;
+            int px = x + dx;
+            if (px < 0 || px >= SCREEN_W) continue;
             int cx = 0, cy = 0, in_corner = 0;
             if (dx < r && dy < r)                     { cx = r - dx;             cy = r - dy;             in_corner = 1; }
             else if (dx >= w - r && dy < r)           { cx = dx - (w - r - 1);   cy = r - dy;             in_corner = 1; }
@@ -277,13 +355,13 @@ void gfx_circle(int cx, int cy, int radius, uint32_t fill) {
     uint8_t a = (uint8_t)((fill >> 24) & 0xFF);
     int r2 = radius * radius;
     for (int dy = -radius; dy <= radius; dy++) {
-        int py = cy + dy + g_off_y;
-        if (py < 0 || py >= (int)g_fb_h) continue;
-        uint32_t *line = g_backbuf + py * g_fb_w;
+        int py = cy + dy;
+        if (py < 0 || py >= SCREEN_H) continue;
+        uint32_t *line = g_backbuf + py * SCREEN_W;
         for (int dx = -radius; dx <= radius; dx++) {
             if (dx * dx + dy * dy <= r2) {
-                int px = cx + dx + g_off_x;
-                if (px >= 0 && px < (int)g_fb_w) blend_px(&line[px], fill, a);
+                int px = cx + dx;
+                if (px >= 0 && px < SCREEN_W) blend_px(&line[px], fill, a);
             }
         }
     }
@@ -292,13 +370,13 @@ void gfx_circle(int cx, int cy, int radius, uint32_t fill) {
 void gfx_blit_rgba(int x, int y, int w, int h, const uint32_t *pixels) {
     if (!pixels) return;
     for (int row = 0; row < h; row++) {
-        int py = y + row + g_off_y;
-        if (py < 0 || py >= (int)g_fb_h) continue;
-        uint32_t *dst = g_backbuf + py * g_fb_w;
+        int py = y + row;
+        if (py < 0 || py >= SCREEN_H) continue;
+        uint32_t *dst = g_backbuf + py * SCREEN_W;
         const uint32_t *src = pixels + row * w;
         for (int col = 0; col < w; col++) {
-            int px = x + col + g_off_x;
-            if (px >= 0 && px < (int)g_fb_w) dst[px] = src[col];
+            int px = x + col;
+            if (px >= 0 && px < SCREEN_W) dst[px] = src[col];
         }
     }
 }
@@ -392,14 +470,14 @@ void gfx_text_ttf(int x, int y, const char *str, float px, uint32_t color, int b
             if (ge) {
                 if (ge->bmp) {
                     for (int row = 0; row < ge->h; row++) {
-                        int py = y + ge->yoff + row + g_off_y;
-                        if (py < 0 || py >= (int)g_fb_h) continue;
-                        uint32_t *line = g_backbuf + py * g_fb_w;
+                        int py = y + ge->yoff + row;
+                        if (py < 0 || py >= SCREEN_H) continue;
+                        uint32_t *line = g_backbuf + py * SCREEN_W;
                         for (int col = 0; col < ge->w; col++) {
                             uint8_t a = ge->bmp[row * ge->w + col];
                             if (a > 4) {
-                                int px_i = cx + ge->xoff + col + g_off_x;
-                                if (px_i >= 0 && px_i < (int)g_fb_w) blend_px(&line[px_i], color, a);
+                                int px_i = cx + ge->xoff + col;
+                                if (px_i >= 0 && px_i < SCREEN_W) blend_px(&line[px_i], color, a);
                             }
                         }
                     }
@@ -520,15 +598,20 @@ const uint32_t *gfx_get_iso_cover(const char *dir_path, const char *filename) {
 }
 
 void gfx_flip(void) {
-    /* Salin backbuffer RAM -> kedua RSX VRAM saat ada perubahan agar idle flip selalu identik */
-    memcpy(g_fb[g_cur_buf], g_backbuf, g_fb_h * g_pitch);
+    /* Salin backbuffer RAM -> kedua RSX VRAM (otomatis scale penuh untuk 1080p / 480p / 576p) */
+    const uint32_t *src_fb = g_backbuf;
+    if (g_needs_scale && g_scale_buf) {
+        scale_backbuf_to_stage();
+        src_fb = g_scale_buf;
+    }
+    memcpy(g_fb[g_cur_buf], src_fb, g_fb_h * g_pitch);
     gcmResetFlipStatus();
     gcmSetFlip(g_ctx, g_cur_buf);
     rsxFlushBuffer(g_ctx);
     gcmSetWaitFlip(g_ctx);
     wait_flip();
     g_cur_buf ^= 1;
-    memcpy(g_fb[g_cur_buf], g_backbuf, g_fb_h * g_pitch);
+    memcpy(g_fb[g_cur_buf], src_fb, g_fb_h * g_pitch);
 }
 
 void gfx_flip_idle(void) {

@@ -322,7 +322,7 @@ static void draw_main_ui(void) {
     int right_edge = SCREEN_W - PAD_X;
     gfx_text_right(right_edge, PAD_Y + 25, clk, 26.0f, COL_WHITE, 1);
     gfx_rounded_rect(right_edge - 296, PAD_Y + 2, 198, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
-    gfx_text_center(right_edge - 197, PAD_Y + 21, "NASIVA STORAGE v5.9", 13.0f, COL_WHITE, 1);
+    gfx_text_center(right_edge - 197, PAD_Y + 21, "NASIVA STORAGE v6.0", 13.0f, COL_WHITE, 1);
 
     /* Baris 1 Header (realtime): CPU, RSX, FAN %, Play Time */
     uint32_t up_sec = (g_start_ms > 0) ? (uint32_t)((now_ms() - g_start_ms) / 1000ULL) : 0;
@@ -739,13 +739,26 @@ static void show_busy_modal(const char *title, const char *subtitle, const char 
     gfx_flip();
 }
 
+static uint64_t g_last_del_ui_ms = 0;
+
 static void on_delete_progress(int cur_idx, int total_items, const char *name, void *userdata) {
     (void)userdata;
-    char sub[64];
-    int pct = (total_items > 0) ? (cur_idx * 100) / total_items : 50;
+    uint64_t tnow = now_ms();
+    if (cur_idx > 1 && (total_items <= 0 || cur_idx < total_items) && (tnow - g_last_del_ui_ms) < 120ULL) {
+        return;
+    }
+    g_last_del_ui_ms = tnow;
+
+    char sub[80], det[80];
+    int eff_tot = (total_items > 0) ? total_items : cur_idx;
+    if (cur_idx > eff_tot) eff_tot = cur_idx;
+    int pct = (eff_tot > 0) ? (int)(((uint64_t)cur_idx * 100ULL) / (uint64_t)eff_tot) : 0;
+    if (pct >= 100 && cur_idx < eff_tot) pct = 99;
     if (pct > 100) pct = 100;
-    snprintf(sub, sizeof(sub), "Menghapus item %d dari %d...", cur_idx, total_items > 0 ? total_items : cur_idx);
-    show_busy_modal("Deleting...", sub, name, pct);
+
+    snprintf(sub, sizeof(sub), "Menghapus file %d / %d  (%d%%)", cur_idx, eff_tot, pct);
+    snprintf(det, sizeof(det), "File: %.48s", name ? name : "");
+    show_busy_modal("Deleting...", sub, det, pct);
 }
 
 static void render_copy_modal(const CopyProgress *prog, void *userdata) {
@@ -1069,9 +1082,14 @@ static void execute_copy_to_dir(const char *target_dir) {
         int rc = fs_execute_copy_queue(tasks, task_count, total_bytes, render_copy_modal, check_pad_cancel, dctx, &g_copy_summary, err, sizeof(err));
         if (rc == 0) {
             if (g_clip_is_cut) {
+                show_busy_modal("Deleting...", "Menghitung total file sumber yang akan dihapus...", "", -1);
+                int total_del_files = 0;
+                for (int i = 0; i < g_clip_count; i++) total_del_files += fs_count_tree_items(g_clip_paths[i]);
+                if (total_del_files < 1) total_del_files = g_clip_count;
                 int done = 0;
+                g_last_del_ui_ms = 0;
                 for (int i = 0; i < g_clip_count; i++) {
-                    fs_delete_recursive_cb(g_clip_paths[i], &done, g_clip_count, on_delete_progress, NULL);
+                    fs_delete_recursive_cb(g_clip_paths[i], &done, total_del_files, on_delete_progress, NULL);
                 }
             }
             if (has_multi_file_folder && dctx && dctx->count > 0) {
@@ -1431,9 +1449,16 @@ static void prepare_delete_installed_games(void) {
 }
 
 static void execute_delete_installed_games(void) {
-    int done = 0;
+    show_busy_modal("Deleting...", "Menghitung total file game & cache yang akan dihapus...", "", -1);
+    int total_del_files = 0;
     for (int i = 0; i < g_del_path_count; i++) {
-        fs_delete_recursive_cb(g_del_paths[i], &done, g_del_path_count, on_delete_progress, NULL);
+        total_del_files += fs_count_tree_items(g_del_paths[i]);
+    }
+    if (total_del_files < 1) total_del_files = g_del_path_count;
+    int done = 0;
+    g_last_del_ui_ms = 0;
+    for (int i = 0; i < g_del_path_count; i++) {
+        fs_delete_recursive_cb(g_del_paths[i], &done, total_del_files, on_delete_progress, NULL);
     }
     reload_files();
     if (g_del_cache_count > 0) {
@@ -1498,8 +1523,8 @@ static void run_menu_action(int idx) {
     } else if (idx == 9) {
         if (g_games_mode) { prepare_delete_installed_games(); return; }
         int any = (count_selected_entries() > 0);
-        int total_del = any ? count_selected_entries() : (g_entry_count > 0 ? 1 : 0);
-        int done = 0;
+        show_busy_modal("Deleting...", "Menghitung total file yang akan dihapus...", "", -1);
+        int total_del_files = 0;
         for (int i = 0; i < g_entry_count; i++) {
             if (any ? g_entries[i].selected : (i == g_entry_cur)) {
                 char p[MAX_PATH_LEN];
@@ -1509,11 +1534,25 @@ static void run_menu_action(int idx) {
                     size_t pl = strlen(g_cur_path);
                     snprintf(p, sizeof(p), (pl > 0 && g_cur_path[pl - 1] == '/') ? "%s%s" : "%s/%s", g_cur_path, g_entries[i].name);
                 }
-                fs_delete_recursive_cb(p, &done, total_del, on_delete_progress, NULL);
+                total_del_files += fs_count_tree_items(p);
+            }
+        }
+        int done = 0;
+        g_last_del_ui_ms = 0;
+        for (int i = 0; i < g_entry_count; i++) {
+            if (any ? g_entries[i].selected : (i == g_entry_cur)) {
+                char p[MAX_PATH_LEN];
+                if (g_saves_mode && i < g_save_count) {
+                    snprintf(p, sizeof(p), "%s", g_saves[i].full_path);
+                } else {
+                    size_t pl = strlen(g_cur_path);
+                    snprintf(p, sizeof(p), (pl > 0 && g_cur_path[pl - 1] == '/') ? "%s%s" : "%s/%s", g_cur_path, g_entries[i].name);
+                }
+                fs_delete_recursive_cb(p, &done, total_del_files, on_delete_progress, NULL);
             }
         }
         reload_files();
-        snprintf(g_toast, sizeof(g_toast), "Selesai! %d item telah dihapus permanen.", done);
+        snprintf(g_toast, sizeof(g_toast), "Selesai! %d file/folder telah dihapus permanen.", done);
     } else if (idx == 10) {
         for (int i = 0; i < g_entry_count; i++) g_entries[i].selected = 1;
     } else if (idx == 11) {
