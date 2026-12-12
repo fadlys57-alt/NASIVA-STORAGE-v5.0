@@ -71,6 +71,9 @@ int  is_split_iso_cont(const char *path);
 
 int  fs_ntfs_mount_all(void);
 void fs_ntfs_unmount_all(void);
+int  fs_ntfs_unmount_one(const char *mount_name);
+int  fs_eject_fat32_usb(const char *dev_path);
+int  fs_eject_all_usb(int *ntfs_done, int *fat32_done);
 int  fs_get_ntfs_count(void);
 const char *fs_get_ntfs_name(int index);
 

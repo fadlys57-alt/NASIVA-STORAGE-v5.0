@@ -6,7 +6,7 @@
 #define SCREEN_W 1280
 #define SCREEN_H 720
 
-/* Tema Minimalis Hitam Putih (Monochrome) */
+/* Tema Minimalis Hitam Putih (Monochrome) + Aksen Status Kesehatan/Kecepatan */
 #define COL_BG_TOP      0xFF09090B
 #define COL_BG_BOT      0xFF16161A
 
@@ -23,6 +23,13 @@
 #define COL_GRAY        0xFF71717A
 #define COL_DARK_GRAY   0xFF27272A
 #define COL_BLACK       0xFF09090B
+
+#define COL_GREEN       0xFF22C55E
+#define COL_YELLOW      0xFFEAB308
+#define COL_RED         0xFFEF4444
+#define COL_GREEN_BG    0xFF102A1B
+#define COL_YELLOW_BG   0xFF2D240B
+#define COL_RED_BG      0xFF2E1215
 
 #define ICON_USB    0
 #define ICON_HDD    1
