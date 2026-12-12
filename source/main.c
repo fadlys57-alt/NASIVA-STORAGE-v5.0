@@ -65,6 +65,9 @@ static UsbPickItem    g_usb_pick[MAX_DEVICES + 2];
 static int            g_usb_pick_count = 0;
 static int            g_usb_pick_cur   = 0;
 static int            g_usb_pick_mode  = USB_PICK_SPEED;
+static int            g_usb_hdr_state  = 0; /* 0=tidak ada, 1=terpasang (belum teruji), 2=teruji */
+static int            g_usb_hdr_rating = USB_SPEED_OPTIMAL;
+static double         g_usb_hdr_mbps   = 0.0;
 
 static char      g_cur_path[MAX_PATH_LEN] = "/dev_hdd0";
 static FileEntry g_entries[MAX_ENTRIES];
@@ -326,6 +329,32 @@ static void rebuild_devices(int rescan_ntfs) {
     if (g_dev_cur >= g_dev_count) g_dev_cur = 0;
 }
 
+static void refresh_usb_header_status(void) {
+    /* Cari drive USB pertama yang terpasang (NTFS/EXT atau FAT32) lalu lakukan probe cepat 4 MB */
+    const char *usb_path = NULL;
+    for (int i = 0; i < g_dev_count; i++) {
+        if (g_devices[i].icon == ICON_USB) {
+            usb_path = g_devices[i].path;
+            break;
+        }
+    }
+    if (!usb_path) {
+        g_usb_hdr_state  = 0;
+        g_usb_hdr_mbps   = 0.0;
+        return;
+    }
+    double mbps = 0.0;
+    int rating = -1;
+    if (usb_quick_speed_probe(usb_path, &mbps, &rating) == 0) {
+        g_usb_hdr_state  = 2;
+        g_usb_hdr_mbps   = mbps;
+        g_usb_hdr_rating = rating;
+    } else {
+        g_usb_hdr_state  = 1;
+        g_usb_hdr_mbps   = 0.0;
+    }
+}
+
 static int count_selected_entries(void) {
     int c = 0;
     for (int i = 0; i < g_entry_count; i++) if (g_entries[i].selected) c++;
@@ -350,8 +379,8 @@ static void draw_main_ui(void) {
 
     int right_edge = SCREEN_W - PAD_X;
     gfx_text_right(right_edge, PAD_Y + 25, clk, 26.0f, COL_WHITE, 1);
-    gfx_rounded_rect(right_edge - 296, PAD_Y + 2, 198, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
-    gfx_text_center(right_edge - 197, PAD_Y + 21, "NASIVA STORAGE v6.1", 13.0f, COL_WHITE, 1);
+    gfx_rounded_rect(right_edge - 178, PAD_Y + 2, 82, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
+    gfx_text_center(right_edge - 137, PAD_Y + 21, "v6.2", 13.5f, COL_WHITE, 1);
 
     /* Baris 1 Header (realtime): CPU, RSX, FAN %, Play Time */
     uint32_t up_sec = (g_start_ms > 0) ? (uint32_t)((now_ms() - g_start_ms) / 1000ULL) : 0;
@@ -365,7 +394,7 @@ static void draw_main_ui(void) {
                  g_sysinfo.cpu_c, g_sysinfo.rsx_c,
                  up_sec / 3600, (up_sec % 3600) / 60, up_sec % 60);
     }
-    gfx_text_right(right_edge - 312, PAD_Y + 21, top_sys, 14.0f, COL_WHITE, 1);
+    gfx_text_right(right_edge - 194, PAD_Y + 21, top_sys, 14.0f, COL_WHITE, 1);
 
     /* Baris 2 Header (realtime): Pill Kesehatan HDD + HDD0 Sisa, USB Sisa, RAM, Mode PS3HEN/CFW */
     char sub_r[180], s_hfree[24], s_ufree[24], s_ram[24];
@@ -406,13 +435,41 @@ static void draw_main_ui(void) {
     } else {
         snprintf(hdd_pill, sizeof(hdd_pill), "HDD SMART: N/A");
     }
+    /* Pill Status Koneksi USB (Sempurna / Cukup / Lambat / Tidak Ada) */
+    char usb_pill[64];
+    uint32_t up_col = COL_SILVER, up_bg = COL_DARK_GRAY, up_bdr = COL_CARD_BDR;
+    if (g_usb_hdr_state == 0) {
+        snprintf(usb_pill, sizeof(usb_pill), "USB: Tidak Ada");
+    } else if (g_usb_hdr_state == 1) {
+        snprintf(usb_pill, sizeof(usb_pill), "USB: Terpasang");
+        up_col = COL_LIGHT; up_bg = COL_DARK_GRAY; up_bdr = COL_SILVER;
+    } else if (g_usb_hdr_rating == USB_SPEED_OPTIMAL) {
+        snprintf(usb_pill, sizeof(usb_pill), "USB: Sempurna (%.0fMB/s)", g_usb_hdr_mbps);
+        up_col = COL_GREEN; up_bg = COL_GREEN_BG; up_bdr = COL_GREEN;
+    } else if (g_usb_hdr_rating == USB_SPEED_NORMAL) {
+        snprintf(usb_pill, sizeof(usb_pill), "USB: Cukup (%.0fMB/s)", g_usb_hdr_mbps);
+        up_col = COL_YELLOW; up_bg = COL_YELLOW_BG; up_bdr = COL_YELLOW;
+    } else {
+        snprintf(usb_pill, sizeof(usb_pill), "USB: Lambat! Cek Kabel");
+        up_col = COL_RED; up_bg = COL_RED_BG; up_bdr = COL_RED;
+    }
+
     int sub_w  = gfx_text_width(sub_r, 13.5f, 0);
-    int pill_w = gfx_text_width(hdd_pill, 12.5f, 1) + 22;
-    if (pill_w < 120) pill_w = 120;
-    int pill_x = right_edge - sub_w - 14 - pill_w;
-    if (pill_x < 332) pill_x = 332;
-    gfx_rounded_rect(pill_x, PAD_Y + 31, pill_w, 22, 11, hp_bg, hp_bdr, 1);
-    gfx_text_center(pill_x + pill_w / 2, PAD_Y + 46, hdd_pill, 12.5f, hp_col, 1);
+    int up_w   = gfx_text_width(usb_pill, 12.0f, 1) + 20;
+    if (up_w < 108) up_w = 108;
+    int hp_w   = gfx_text_width(hdd_pill, 12.0f, 1) + 20;
+    if (hp_w < 110) hp_w = 110;
+
+    int up_x = right_edge - sub_w - 12 - up_w;
+    int hp_x = up_x - 8 - hp_w;
+    if (hp_x >= 320) {
+        gfx_rounded_rect(hp_x, PAD_Y + 31, hp_w, 22, 11, hp_bg, hp_bdr, 1);
+        gfx_text_center(hp_x + hp_w / 2, PAD_Y + 46, hdd_pill, 12.0f, hp_col, 1);
+    }
+    if (up_x >= 320) {
+        gfx_rounded_rect(up_x, PAD_Y + 31, up_w, 22, 11, up_bg, up_bdr, 1);
+        gfx_text_center(up_x + up_w / 2, PAD_Y + 46, usb_pill, 12.0f, up_col, 1);
+    }
 
     /* --- LEFT SIDEBAR (DEVICES) --- */
     int sx = PAD_X, sy = 88, sw = 286, sh = 556;
@@ -1194,6 +1251,7 @@ static int check_pad_cancel(void *userdata) {
 static void do_refresh_devices(void) {
     show_busy_modal("Scanning Devices...", "Mendeteksi HDD Eksternal USB & NTFS", "Mohon tunggu sebentar...", -1);
     rebuild_devices(1);
+    refresh_usb_header_status();
     snprintf(g_toast, sizeof(g_toast), "Devices diperbarui! Terdeteksi %d drive NTFS.", fs_get_ntfs_count());
     if (!fs_path_exists(g_cur_path) && g_dev_count > 0) {
         strncpy(g_cur_path, g_devices[0].path, sizeof(g_cur_path) - 1);
@@ -1838,6 +1896,9 @@ static void execute_usb_speed_item(const UsbPickItem *it) {
         g_focus = 5;
         return;
     }
+    g_usb_hdr_state  = 2;
+    g_usb_hdr_mbps   = g_usb_speed.read_mbps;
+    g_usb_hdr_rating = g_usb_speed.rating;
     g_focus = 12;
 }
 
@@ -1851,6 +1912,7 @@ static void execute_usb_eject_item(const UsbPickItem *it) {
         fs_eject_all_usb(&nc, &fc);
         g_ejected_fat32_mask = probe_usb_mask();
         rebuild_devices(0);
+        refresh_usb_header_status();
         if (g_cur_path[0] != '@' && strncmp(g_cur_path, "/dev_hdd0", 9) != 0) {
             strcpy(g_cur_path, "/dev_hdd0");
             for (int i = 0; i < g_dev_count; i++) {
@@ -1883,6 +1945,7 @@ static void execute_usb_eject_item(const UsbPickItem *it) {
     }
 
     rebuild_devices(0);
+    refresh_usb_header_status();
     if (ejected_cur) {
         strcpy(g_cur_path, "/dev_hdd0");
         for (int i = 0; i < g_dev_count; i++) {
@@ -2020,6 +2083,7 @@ int main(int argc, char *argv[]) {
     fs_get_ps3_sysinfo(&g_sysinfo);
     hdd_health_read(&g_hdd_health);
     g_hdd_health_loaded = 1;
+    refresh_usb_header_status();
     uint64_t hold_start = 0, last_rep = 0, last_usb_check = now_ms(), last_sys_check = now_ms(), last_hdd_check = now_ms();
     int dirty = 1;
     int last_min = -1;
@@ -2079,6 +2143,7 @@ int main(int argc, char *argv[]) {
             uint32_t cur_mask = probe_usb_mask();
             if (cur_mask != g_usb_mask) {
                 rebuild_devices(0);
+                refresh_usb_header_status();
                 snprintf(g_toast, sizeof(g_toast), "Perubahan USB terdeteksi! Tekan SELECT jika HDD NTFS.");
                 dirty = 1;
             }

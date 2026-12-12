@@ -821,3 +821,75 @@ int usb_speed_test_run(const char *dev_label, const char *dev_tag, const char *d
                        out->verdict_desc, sizeof(out->verdict_desc));
     return 0;
 }
+
+/* Tes cepat 4 MB read-only pada USB agar header langsung menampilkan apakah USB terpasang sempurna */
+int usb_quick_speed_probe(const char *dev_path, double *mbps_out, int *rating_out) {
+    if (mbps_out) *mbps_out = 0.0;
+    if (rating_out) *rating_out = -1;
+    if (!dev_path || !dev_path[0]) return -1;
+
+    char sample_path[MAX_PATH_LEN] = "";
+    char sample_name[256] = "";
+    uint64_t sample_size = 0;
+    find_large_file_on_usb(dev_path, 0, sample_path, sizeof(sample_path), sample_name, sizeof(sample_name), &sample_size);
+
+    const uint64_t min_sample = 2ULL * 1024ULL * 1024ULL;
+    const uint64_t max_probe  = 4ULL * 1024ULL * 1024ULL;
+    if (sample_size < min_sample || sample_path[0] == '\0') return -1;
+
+    uint8_t *buf = (uint8_t *)memalign(64, BENCH_CHUNK_SIZE);
+    if (!buf) buf = (uint8_t *)malloc(BENCH_CHUNK_SIZE);
+    if (!buf) return -1;
+
+    uint64_t target = (sample_size > max_probe) ? max_probe : sample_size;
+    (void)target;
+    uint64_t done = 0;
+    double t0 = bench_time_sec();
+    int ok = 0;
+
+    int is_ntfs = 0;
+#ifdef USE_NTFS
+    is_ntfs = is_ntfs_like(dev_path);
+    if (is_ntfs) {
+        char npath[MAX_PATH_LEN];
+        norm_ntfs_path(sample_path, npath, sizeof(npath));
+        int fd = ps3ntfs_open(npath, O_RDONLY, 0);
+        if (fd >= 0) {
+            while (done < target) {
+                size_t want = (size_t)((target - done > BENCH_CHUNK_SIZE) ? BENCH_CHUNK_SIZE : (target - done));
+                ssize_t nr = ps3ntfs_read(fd, (char *)buf, want);
+                if (nr <= 0) break;
+                done += (uint64_t)nr;
+            }
+            ps3ntfs_close(fd);
+            ok = (done >= min_sample);
+        }
+    }
+#endif
+    if (!is_ntfs) {
+#ifdef __lv2ppu__
+        s32 fd = -1;
+        if (sysLv2FsOpen(sample_path, SYS_O_RDONLY, &fd, 0, NULL, 0) == 0) {
+            while (done < target) {
+                u64 want = (target - done > BENCH_CHUNK_SIZE) ? BENCH_CHUNK_SIZE : (target - done);
+                u64 nr = 0;
+                if (sysLv2FsRead(fd, buf, want, &nr) != 0 || nr == 0) break;
+                done += nr;
+            }
+            sysLv2FsClose(fd);
+            ok = (done >= min_sample);
+        }
+#endif
+    }
+
+    double dt = bench_time_sec() - t0;
+    free(buf);
+    if (!ok || dt <= 0.001) return -1;
+
+    double mbps = ((double)done / (1024.0 * 1024.0)) / dt;
+    int rating = USB_SPEED_SLOW;
+    usb_speed_classify(mbps, &rating, NULL, 0, NULL, 0);
+    if (mbps_out) *mbps_out = mbps;
+    if (rating_out) *rating_out = rating;
+    return 0;
+}

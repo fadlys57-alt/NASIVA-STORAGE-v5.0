@@ -89,6 +89,9 @@ int  usb_speed_test_run(const char *dev_label, const char *dev_tag, const char *
                         UsbSpeedResult *out, BenchStepCallback on_step);
 
 /* Klasifikasi kecepatan USB PS3 (pure-C, host-testable) */
+/* Tes cepat 4 MB read-only untuk status header (Sempurna / Cukup / Lambat) */
+int  usb_quick_speed_probe(const char *dev_path, double *mbps_out, int *rating_out);
+
 void usb_speed_classify(double read_mbps, int *rating_out,
                         char *title_out, size_t title_len,
                         char *desc_out, size_t desc_len);
