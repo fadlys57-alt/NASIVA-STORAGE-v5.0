@@ -521,6 +521,59 @@ int fs_count_tree_items(const char *path) {
 #endif
 }
 
+uint64_t fs_calc_dir_size_and_count(const char *path, int *item_count_out) {
+    if (!path || !path[0]) return 0;
+#ifdef __lv2ppu__
+    s32 dfd = -1;
+    if (sysLv2FsOpenDir(path, &dfd) != 0) {
+        sysFSStat st;
+        if (sysLv2FsStat(path, &st) == 0) {
+            if (item_count_out) (*item_count_out)++;
+            return (uint64_t)st.st_size;
+        }
+        return 0;
+    }
+    if (item_count_out) (*item_count_out)++;
+    uint64_t total = 0;
+    sysFSDirent dent;
+    u64 nread = 0;
+    while (sysLv2FsReadDir(dfd, &dent, &nread) == 0 && nread > 0) {
+        if (strcmp(dent.d_name, ".") == 0 || strcmp(dent.d_name, "..") == 0) continue;
+        char child[MAX_PATH_LEN];
+        join_path(path, dent.d_name, child, sizeof(child));
+        if (dent.d_type == 1) {
+            total += fs_calc_dir_size_and_count(child, item_count_out);
+        } else {
+            sysFSStat st;
+            if (sysLv2FsStat(child, &st) == 0) total += (uint64_t)st.st_size;
+            if (item_count_out) (*item_count_out)++;
+        }
+    }
+    sysLv2FsCloseDir(dfd);
+    return total;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    if (!S_ISDIR(st.st_mode)) {
+        if (item_count_out) (*item_count_out)++;
+        return (uint64_t)st.st_size;
+    }
+    DIR *dir = opendir(path);
+    if (!dir) return 0;
+    if (item_count_out) (*item_count_out)++;
+    uint64_t total = 0;
+    struct dirent *dent = NULL;
+    while ((dent = readdir(dir)) != NULL) {
+        if (strcmp(dent->d_name, ".") == 0 || strcmp(dent->d_name, "..") == 0) continue;
+        char child[MAX_PATH_LEN];
+        join_path(path, dent->d_name, child, sizeof(child));
+        total += fs_calc_dir_size_and_count(child, item_count_out);
+    }
+    closedir(dir);
+    return total;
+#endif
+}
+
 int fs_delete_recursive_cb(const char *path, int *done_cnt, int total_est,
                            DeleteProgressCallback on_del, void *userdata) {
     const char *sl = strrchr(path, '/');
@@ -543,7 +596,13 @@ int fs_delete_recursive_cb(const char *path, int *done_cnt, int total_est,
         while (ps3ntfs_dirnext(pdir, fname, &cst) == 0) {
             if (strcmp(fname, ".") == 0 || strcmp(fname, "..") == 0) continue;
             char child[MAX_PATH_LEN]; join_path(npath, fname, child, sizeof(child));
-            fs_delete_recursive_cb(child, done_cnt, total_est, on_del, userdata);
+            if (S_ISDIR(cst.st_mode)) {
+                fs_delete_recursive_cb(child, done_cnt, total_est, on_del, userdata);
+            } else {
+                ps3ntfs_unlink(child);
+                int cur = done_cnt ? ++(*done_cnt) : 1;
+                if (on_del) on_del(cur, total_est, fname, userdata);
+            }
         }
         ps3ntfs_dirclose(pdir);
         int r = ps3ntfs_unlink(npath);
@@ -1420,6 +1479,8 @@ int fs_scan_installed_games(const char *hdd_root, InstalledGame *games, int max_
         strcpy(g->category, "ISO");
         join_path(dir_path, entries[i].name, g->main_path, sizeof(g->main_path));
         g->size = entries[i].size;
+        g->size_known = 1;
+        g->item_count = 1;
     }
 
     /* 2. Scan /dev_hdd0/GAMES (JB Folder games) */

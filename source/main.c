@@ -135,6 +135,8 @@ static int           g_del_path_count  = 0;
 static int           g_del_game_count  = 0;
 static int           g_del_cache_count = 0;
 static char          g_del_first_title[128] = "";
+static uint64_t      g_del_total_bytes      = 0;
+static int           g_del_est_items        = 0;
 
 static const char *MENU_ITEMS[] = {
     "Copy to PS3ISO (HDD0)",
@@ -223,6 +225,26 @@ static uint64_t calc_selected_bytes(void) {
         }
     }
     return tot;
+}
+
+static void ensure_game_size_computed(int idx) {
+    if (idx < 0 || idx >= g_game_count) return;
+    InstalledGame *gm = &g_games[idx];
+    if (gm->size_known) {
+        g_entries[idx].size = gm->size;
+        return;
+    }
+    char rel[MAX_RELATED_PATHS][MAX_PATH_LEN];
+    int rc = fs_find_related_game_paths("/dev_hdd0", gm, rel, MAX_RELATED_PATHS);
+    uint64_t tot_sz = 0;
+    int tot_items = 0;
+    for (int r = 0; r < rc; r++) {
+        tot_sz += fs_calc_dir_size_and_count(rel[r], &tot_items);
+    }
+    gm->size       = tot_sz;
+    gm->item_count = (tot_items > 0) ? tot_items : 1;
+    gm->size_known = 1;
+    g_entries[idx].size = tot_sz;
 }
 
 static void reload_files(void) {
@@ -323,7 +345,6 @@ static void rebuild_devices(int rescan_ntfs) {
     add_device("SAVEDATA INTERNAL", "SAVE", "@SAVES",             ICON_FOLDER);
     add_device("HDD0",              "PS3",  "/dev_hdd0",          ICON_HDD);
     add_device("PS3ISO",            "ISO",  "/dev_hdd0/PS3ISO",   ICON_DISC);
-    add_device("game internal",     "OFW",  "/dev_hdd0/game",     ICON_FOLDER);
     add_device("packages",          "PS3",  "/dev_hdd0/packages", ICON_PKG);
 
     if (g_dev_cur >= g_dev_count) g_dev_cur = 0;
@@ -380,7 +401,7 @@ static void draw_main_ui(void) {
     int right_edge = SCREEN_W - PAD_X;
     gfx_text_right(right_edge, PAD_Y + 25, clk, 26.0f, COL_WHITE, 1);
     gfx_rounded_rect(right_edge - 178, PAD_Y + 2, 82, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
-    gfx_text_center(right_edge - 137, PAD_Y + 21, "v6.2", 13.5f, COL_WHITE, 1);
+    gfx_text_center(right_edge - 137, PAD_Y + 21, "v6.3", 13.5f, COL_WHITE, 1);
 
     /* Baris 1 Header (realtime): CPU, RSX, FAN %, Play Time */
     uint32_t up_sec = (g_start_ms > 0) ? (uint32_t)((now_ms() - g_start_ms) / 1000ULL) : 0;
@@ -565,10 +586,13 @@ static void draw_main_ui(void) {
                 }
                 gfx_text_ttf(fx + 82, ry + 49, sub, 14.0f, is_cur ? COL_DARK_GRAY : COL_SILVER, 0);
 
-                if (gm->size > 0) {
+                if (gm->size_known && gm->size > 0) {
                     char sz[32]; format_bytes_str(gm->size, sz, sizeof(sz));
                     gfx_text_right(fx + fw - (e->selected ? 74 : 38), ry + 36, sz, 17.0f,
                                    is_cur ? COL_BLACK : COL_LIGHT, 1);
+                } else if (!gm->size_known) {
+                    gfx_text_right(fx + fw - (e->selected ? 74 : 38), ry + 36, "...", 16.0f,
+                                   is_cur ? COL_DARK_GRAY : COL_SILVER, 1);
                 } else {
                     gfx_text_right(fx + fw - (e->selected ? 74 : 38), ry + 36, gm->category, 16.0f,
                                    is_cur ? COL_BLACK : COL_SILVER, 1);
@@ -611,23 +635,35 @@ static void draw_main_ui(void) {
         int by = fy + fh - 42;
         if (sel_cnt > 0) {
             uint64_t sel_b = calc_selected_bytes();
-            int over = (g_hdd_free > 0 && sel_b > g_hdd_free);
-            gfx_rounded_rect(fx + 16, by, fw - 32, 30, 15, over ? COL_WHITE : COL_PATH_BG, COL_WHITE, 1);
             char sb[24], sh[24], sr[24], line[160];
             format_bytes_str(sel_b, sb, sizeof(sb));
             format_bytes_str(g_hdd_free, sh, sizeof(sh));
-            if (sel_b > 0 && over) {
-                format_bytes_str(sel_b - g_hdd_free, sr, sizeof(sr));
-                snprintf(line, sizeof(line), "PENUH! Dipilih: %d (%s)  |  HDD0: %s  |  Kurang: %s", sel_cnt, sb, sh, sr);
-            } else if (sel_b > 0 && g_hdd_free > 0) {
-                format_bytes_str(g_hdd_free - sel_b, sr, sizeof(sr));
-                snprintf(line, sizeof(line), "Dipilih: %d (%s)  |  HDD0 Saat ini: %s  |  Sisa nanti: %s", sel_cnt, sb, sh, sr);
-            } else if (sel_b > 0) {
-                snprintf(line, sizeof(line), "Dipilih: %d (%s)  |  HDD0 Saat ini: %s", sel_cnt, sb, sh);
+            if (g_games_mode) {
+                gfx_rounded_rect(fx + 16, by, fw - 32, 30, 15, COL_GREEN_BG, COL_GREEN, 1);
+                if (sel_b > 0) {
+                    format_bytes_str(g_hdd_free + sel_b, sr, sizeof(sr));
+                    snprintf(line, sizeof(line), "Hapus: %d game (%s)  |  HDD0: %s  ->  Sisa setelah hapus: %s",
+                             sel_cnt, sb, sh, sr);
+                } else {
+                    snprintf(line, sizeof(line), "Hapus: %d game  |  HDD0 Saat ini: %s", sel_cnt, sh);
+                }
+                gfx_text_ttf(fx + 32, by + 20, line, 14.0f, COL_WHITE, 1);
             } else {
-                snprintf(line, sizeof(line), "Dipilih: %d item  |  HDD0 Saat ini: %s", sel_cnt, sh);
+                int over = (g_hdd_free > 0 && sel_b > g_hdd_free);
+                gfx_rounded_rect(fx + 16, by, fw - 32, 30, 15, over ? COL_WHITE : COL_PATH_BG, COL_WHITE, 1);
+                if (sel_b > 0 && over) {
+                    format_bytes_str(sel_b - g_hdd_free, sr, sizeof(sr));
+                    snprintf(line, sizeof(line), "PENUH! Dipilih: %d (%s)  |  HDD0: %s  |  Kurang: %s", sel_cnt, sb, sh, sr);
+                } else if (sel_b > 0 && g_hdd_free > 0) {
+                    format_bytes_str(g_hdd_free - sel_b, sr, sizeof(sr));
+                    snprintf(line, sizeof(line), "Dipilih: %d (%s)  |  HDD0 Saat ini: %s  |  Sisa nanti: %s", sel_cnt, sb, sh, sr);
+                } else if (sel_b > 0) {
+                    snprintf(line, sizeof(line), "Dipilih: %d (%s)  |  HDD0 Saat ini: %s", sel_cnt, sb, sh);
+                } else {
+                    snprintf(line, sizeof(line), "Dipilih: %d item  |  HDD0 Saat ini: %s", sel_cnt, sh);
+                }
+                gfx_text_ttf(fx + 32, by + 20, line, 14.0f, over ? COL_BLACK : COL_WHITE, 1);
             }
-            gfx_text_ttf(fx + 32, by + 20, line, 14.0f, over ? COL_BLACK : COL_WHITE, 1);
         } else {
             gfx_rounded_rect(fx + 16, by, fw - 32, 30, 15, COL_PATH_BG, COL_CARD_BDR, 1);
             if (g_toast[0] != '\0') {
@@ -817,7 +853,14 @@ static void draw_main_ui(void) {
         } else {
             snprintf(l2, sizeof(l2), "Total %d item game akan dihapus permanen dari /dev_hdd0.", g_del_path_count);
         }
-        gfx_text_center(ox + ow / 2, oy + 144, l2, 16.0f, COL_SILVER, 0);
+        gfx_text_center(ox + ow / 2, oy + 140, l2, 16.0f, COL_SILVER, 0);
+        if (g_del_total_bytes > 0) {
+            char s_freed[24], s_after[24], l3[128];
+            format_bytes_str(g_del_total_bytes, s_freed, sizeof(s_freed));
+            format_bytes_str(g_hdd_free + g_del_total_bytes, s_after, sizeof(s_after));
+            snprintf(l3, sizeof(l3), "Ruang dibebaskan: %s  |  Sisa HDD0 nanti: %s", s_freed, s_after);
+            gfx_text_center(ox + ow / 2, oy + 172, l3, 16.5f, COL_GREEN, 1);
+        }
 
         gfx_rounded_rect(ox + 100, oy + 214, 240, 50, 14, g_modal_btn == 0 ? COL_WHITE : COL_DARK_GRAY, COL_WHITE, 1);
         gfx_text_center(ox + 220, oy + 246, "Hapus Permanen", 18.0f, g_modal_btn == 0 ? COL_BLACK : COL_WHITE, 1);
@@ -1068,8 +1111,10 @@ static uint64_t g_last_del_ui_ms = 0;
 
 static void on_delete_progress(int cur_idx, int total_items, const char *name, void *userdata) {
     (void)userdata;
+    int is_edge = (cur_idx <= 1 || (total_items > 0 && cur_idx >= total_items));
+    if (!is_edge && (cur_idx & 31) != 0) return;
     uint64_t tnow = now_ms();
-    if (cur_idx > 1 && (total_items <= 0 || cur_idx < total_items) && (tnow - g_last_del_ui_ms) < 120ULL) {
+    if (!is_edge && (tnow - g_last_del_ui_ms) < 350ULL) {
         return;
     }
     g_last_del_ui_ms = tnow;
@@ -1746,11 +1791,16 @@ static void prepare_delete_installed_games(void) {
     g_del_path_count  = 0;
     g_del_game_count  = 0;
     g_del_cache_count = 0;
+    g_del_total_bytes = 0;
+    g_del_est_items   = 0;
     g_del_first_title[0] = '\0';
 
     int any = (count_selected_entries() > 0);
     for (int i = 0; i < g_game_count; i++) {
         if (any ? g_entries[i].selected : (i == g_entry_cur)) {
+            ensure_game_size_computed(i);
+            g_del_total_bytes += g_games[i].size;
+            g_del_est_items   += g_games[i].item_count;
             if (g_del_game_count == 0) snprintf(g_del_first_title, sizeof(g_del_first_title), "%s", g_games[i].title);
             g_del_game_count++;
             char rel[MAX_RELATED_PATHS][MAX_PATH_LEN];
@@ -1775,10 +1825,14 @@ static void prepare_delete_installed_games(void) {
 }
 
 static void execute_delete_installed_games(void) {
-    show_busy_modal("Deleting...", "Menghitung total file game & cache yang akan dihapus...", "", -1);
-    int total_del_files = 0;
-    for (int i = 0; i < g_del_path_count; i++) {
-        total_del_files += fs_count_tree_items(g_del_paths[i]);
+    int total_del_files = g_del_est_items;
+    if (total_del_files < 1) {
+        show_busy_modal("Deleting...", "Menyiapkan penghapusan game & cache...", "", -1);
+        for (int i = 0; i < g_del_path_count; i++) {
+            total_del_files += fs_count_tree_items(g_del_paths[i]);
+        }
+    } else {
+        show_busy_modal("Deleting...", "Menghapus game & cache (mode cepat)...", g_del_first_title, 1);
     }
     if (total_del_files < 1) total_del_files = g_del_path_count;
     int done = 0;
@@ -2039,7 +2093,10 @@ static void run_menu_action(int idx) {
         reload_files();
         snprintf(g_toast, sizeof(g_toast), "Selesai! %d file/folder telah dihapus permanen.", done);
     } else if (idx == 10) {
-        for (int i = 0; i < g_entry_count; i++) g_entries[i].selected = 1;
+        for (int i = 0; i < g_entry_count; i++) {
+            g_entries[i].selected = 1;
+            if (g_games_mode && !g_games[i].size_known) ensure_game_size_computed(i);
+        }
     } else if (idx == 11) {
         do_refresh_devices();
     } else if (idx == 12) {
@@ -2284,7 +2341,9 @@ int main(int argc, char *argv[]) {
                     if (g_entry_count > 0) {
                         FileEntry *fe = &g_entries[g_entry_cur];
                         fe->selected ^= 1;
-                        if (fe->selected && fe->is_dir && fe->size == 0 && !g_games_mode && !g_saves_mode) {
+                        if (g_games_mode) {
+                            ensure_game_size_computed(g_entry_cur);
+                        } else if (fe->selected && fe->is_dir && fe->size == 0 && !g_saves_mode) {
                             /* Ambil ukuran dari tag nama folder [X,XX GB] secara instan (0 ms, tanpa lag scan USB!) */
                             uint64_t tagged = parse_size_from_name(fe->name);
                             if (tagged > 0) fe->size = tagged;
@@ -2302,6 +2361,22 @@ int main(int argc, char *argv[]) {
         time_t nt = time(NULL);
         struct tm *tmv = localtime(&nt);
         if (tmv && tmv->tm_min != last_min) { last_min = tmv->tm_min; dirty = 1; }
+
+        if (!dirty && g_games_mode && g_focus == 0 && !g_xmb_open && !btn) {
+            int next_idx = -1;
+            for (int i = g_entry_scroll; i < g_entry_scroll + VISIBLE_ROWS && i < g_game_count; i++) {
+                if (!g_games[i].size_known) { next_idx = i; break; }
+            }
+            if (next_idx < 0) {
+                for (int i = 0; i < g_game_count; i++) {
+                    if (!g_games[i].size_known) { next_idx = i; break; }
+                }
+            }
+            if (next_idx >= 0) {
+                ensure_game_size_computed(next_idx);
+                dirty = 1;
+            }
+        }
 
         if (dirty) {
             draw_main_ui();

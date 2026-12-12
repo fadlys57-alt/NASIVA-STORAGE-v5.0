@@ -80,6 +80,7 @@ const char *fs_get_ntfs_name(int index);
 int  fs_list_dir(const char *path, FileEntry *entries, int max_entries);
 int  fs_mkdir_p(const char *path);
 int  fs_count_tree_items(const char *path);
+uint64_t fs_calc_dir_size_and_count(const char *path, int *item_count_out);
 int  fs_delete_recursive(const char *path);
 int  fs_delete_recursive_cb(const char *path, int *done_cnt, int total_est,
                             DeleteProgressCallback on_del, void *userdata);
@@ -114,7 +115,9 @@ typedef struct {
     char     title_id[16];
     char     category[8];   /* "ISO", "JB", "OFW", "PSN" */
     char     main_path[MAX_PATH_LEN];
-    uint64_t size;          /* ukuran file ISO atau 0 jika folder */
+    uint64_t size;          /* ukuran total game (+ gamedata/cache) */
+    int      size_known;    /* 1 jika ukuran sudah dihitung */
+    int      item_count;    /* estimasi jumlah file+folder (untuk percepat hapus tanpa pre-scan) */
     int      related_count; /* jumlah folder gamedata/cache tambahan di /dev_hdd0/game */
     int      selected;
 } InstalledGame;
