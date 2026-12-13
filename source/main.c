@@ -126,6 +126,27 @@ static uint64_t      g_cur_dev_free      = 0;
 static InstalledGame g_games[MAX_INSTALLED_GAMES];
 static int           g_game_count      = 0;
 static int           g_games_mode      = 0;
+
+#define GAME_CACHE_PATH  "/dev_hdd0/tmp/nasiva_games_cache.bin"
+#define GAME_CACHE_MAGIC 0x4E535643U
+#define GAME_CACHE_VER   1U
+
+typedef struct {
+    char     main_path[MAX_PATH_LEN];
+    int      related_count;
+    uint64_t size;
+    int      item_count;
+} GameSizeCacheEntry;
+
+typedef struct {
+    uint32_t           magic;
+    uint32_t           version;
+    int                count;
+    GameSizeCacheEntry items[MAX_INSTALLED_GAMES];
+} GameSizeCacheFile;
+
+static GameSizeCacheFile g_size_cache;
+static int               g_size_cache_loaded = 0;
 static SavedataEntry g_saves[MAX_SAVEDATA_LIST];
 static int           g_save_count      = 0;
 static int           g_saves_mode      = 0;
@@ -234,6 +255,98 @@ static uint64_t calc_selected_bytes(void) {
         }
     }
     return tot;
+}
+
+static void show_busy_modal(const char *title, const char *subtitle, const char *detail, int pct);
+
+static void game_cache_load(void) {
+    if (g_size_cache_loaded) return;
+    g_size_cache_loaded = 1;
+    memset(&g_size_cache, 0, sizeof(g_size_cache));
+    g_size_cache.magic   = GAME_CACHE_MAGIC;
+    g_size_cache.version = GAME_CACHE_VER;
+#ifdef __lv2ppu__
+    s32 fd = -1;
+    if (sysLv2FsOpen(GAME_CACHE_PATH, SYS_O_RDONLY, &fd, 0, NULL, 0) == 0) {
+        u64 nread = 0;
+        GameSizeCacheFile *tmp = (GameSizeCacheFile *)malloc(sizeof(GameSizeCacheFile));
+        if (tmp) {
+            if (sysLv2FsRead(fd, tmp, sizeof(GameSizeCacheFile), &nread) == 0 &&
+                nread == sizeof(GameSizeCacheFile) &&
+                tmp->magic == GAME_CACHE_MAGIC && tmp->version == GAME_CACHE_VER &&
+                tmp->count >= 0 && tmp->count <= MAX_INSTALLED_GAMES) {
+                memcpy(&g_size_cache, tmp, sizeof(GameSizeCacheFile));
+            }
+            free(tmp);
+        }
+        sysLv2FsClose(fd);
+    }
+#else
+    FILE *fp = fopen(GAME_CACHE_PATH, "rb");
+    if (fp) {
+        GameSizeCacheFile *tmp = (GameSizeCacheFile *)malloc(sizeof(GameSizeCacheFile));
+        if (tmp) {
+            if (fread(tmp, 1, sizeof(GameSizeCacheFile), fp) == sizeof(GameSizeCacheFile) &&
+                tmp->magic == GAME_CACHE_MAGIC && tmp->version == GAME_CACHE_VER &&
+                tmp->count >= 0 && tmp->count <= MAX_INSTALLED_GAMES) {
+                memcpy(&g_size_cache, tmp, sizeof(GameSizeCacheFile));
+            }
+            free(tmp);
+        }
+        fclose(fp);
+    }
+#endif
+}
+
+static void game_cache_save(void) {
+    g_size_cache.magic   = GAME_CACHE_MAGIC;
+    g_size_cache.version = GAME_CACHE_VER;
+    fs_mkdir_p("/dev_hdd0/tmp");
+#ifdef __lv2ppu__
+    s32 fd = -1;
+    if (sysLv2FsOpen(GAME_CACHE_PATH, SYS_O_WRONLY | SYS_O_CREAT | SYS_O_TRUNC, &fd, 0666, NULL, 0) == 0) {
+        u64 written = 0;
+        sysLv2FsWrite(fd, &g_size_cache, sizeof(GameSizeCacheFile), &written);
+        sysLv2FsClose(fd);
+    }
+#else
+    FILE *fp = fopen(GAME_CACHE_PATH, "wb");
+    if (fp) {
+        fwrite(&g_size_cache, 1, sizeof(GameSizeCacheFile), fp);
+        fclose(fp);
+    }
+#endif
+}
+
+static int game_cache_find(const char *main_path, int related_count, uint64_t *size_out, int *items_out) {
+    for (int i = 0; i < g_size_cache.count; i++) {
+        if (g_size_cache.items[i].related_count == related_count &&
+            strcmp(g_size_cache.items[i].main_path, main_path) == 0) {
+            if (size_out)  *size_out  = g_size_cache.items[i].size;
+            if (items_out) *items_out = g_size_cache.items[i].item_count;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void game_cache_upsert(const char *main_path, int related_count, uint64_t size, int item_count) {
+    for (int i = 0; i < g_size_cache.count; i++) {
+        if (strcmp(g_size_cache.items[i].main_path, main_path) == 0) {
+            g_size_cache.items[i].related_count = related_count;
+            g_size_cache.items[i].size          = size;
+            g_size_cache.items[i].item_count    = item_count;
+            return;
+        }
+    }
+    if (g_size_cache.count < MAX_INSTALLED_GAMES) {
+        GameSizeCacheEntry *ce = &g_size_cache.items[g_size_cache.count++];
+        memset(ce, 0, sizeof(*ce));
+        snprintf(ce->main_path, sizeof(ce->main_path), "%s", main_path);
+        ce->related_count = related_count;
+        ce->size          = size;
+        ce->item_count    = item_count;
+    }
 }
 
 static void ensure_game_size_computed(int idx) {
@@ -379,8 +492,50 @@ static void reload_files(void) {
     if (strcmp(g_cur_path, "@GAMES") == 0) {
         g_games_mode = 1;
         g_saves_mode = 0;
+        game_cache_load();
+        if (g_size_cache.count == 0) {
+            show_busy_modal("Memindai Game Internal...", "Membaca daftar game terpasang di /dev_hdd0...",
+                            "Scan pertama kali (hasil otomatis di-cache)", 2);
+        }
         g_game_count = fs_scan_installed_games("/dev_hdd0", g_games, MAX_INSTALLED_GAMES);
         g_entry_count = g_game_count;
+
+        int uncached = 0;
+        for (int i = 0; i < g_game_count; i++) {
+            uint64_t csz = 0;
+            int citems = 0;
+            if (!g_games[i].size_known &&
+                game_cache_find(g_games[i].main_path, g_games[i].related_count, &csz, &citems)) {
+                g_games[i].size       = csz;
+                g_games[i].item_count = citems;
+                g_games[i].size_known = 1;
+            }
+            if (!g_games[i].size_known) uncached++;
+        }
+
+        if (uncached > 0) {
+            int done_u = 0;
+            uint64_t last_ui = 0;
+            for (int i = 0; i < g_game_count; i++) {
+                if (g_games[i].size_known) continue;
+                done_u++;
+                uint64_t tnow = now_ms();
+                if (done_u == 1 || done_u == uncached || (tnow - last_ui) >= 140ULL) {
+                    char sub[96];
+                    int pct = (done_u * 100) / uncached;
+                    snprintf(sub, sizeof(sub), "Membaca ukuran game %d / %d (%d%%) - otomatis di-cache",
+                             done_u, uncached, pct);
+                    show_busy_modal("Memindai Game Internal...", sub, g_games[i].title, pct);
+                    last_ui = tnow;
+                }
+                ensure_game_size_computed(i);
+                game_cache_upsert(g_games[i].main_path, g_games[i].related_count,
+                                  g_games[i].size, g_games[i].item_count);
+            }
+            show_busy_modal("Memindai Game Internal...", "Menyimpan cache daftar game...", "Selesai 100%", 100);
+            game_cache_save();
+        }
+
         for (int i = 0; i < g_game_count; i++) {
             memset(&g_entries[i], 0, sizeof(FileEntry));
             snprintf(g_entries[i].name, sizeof(g_entries[i].name), "%s", g_games[i].title);
@@ -529,7 +684,7 @@ static void draw_main_ui(void) {
     int right_edge = SCREEN_W - PAD_X;
     gfx_text_right(right_edge, PAD_Y + 25, clk, 26.0f, COL_WHITE, 1);
     gfx_rounded_rect(right_edge - 178, PAD_Y + 2, 82, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
-    gfx_text_center(right_edge - 137, PAD_Y + 21, "v6.5", 13.5f, COL_WHITE, 1);
+    gfx_text_center(right_edge - 137, PAD_Y + 21, "v6.7", 13.5f, COL_WHITE, 1);
 
     /* Baris 1 Header (realtime): CPU, RSX, FAN %, Play Time */
     uint32_t up_sec = (g_start_ms > 0) ? (uint32_t)((now_ms() - g_start_ms) / 1000ULL) : 0;
@@ -1327,16 +1482,25 @@ static void show_busy_modal(const char *title, const char *subtitle, const char 
     draw_main_ui();
     gfx_blend_rect(0, 0, SCREEN_W, SCREEN_H, COL_BLACK, 175);
 
-    int ox = 280, oy = 210, ow = 720, oh = 260;
-    gfx_rounded_rect(ox, oy, ow, oh, 20, 0xFF0E0E12, COL_WHITE, 2);
-    gfx_text_center(ox + ow / 2, oy + 54, title, 28.0f, COL_WHITE, 1);
-    gfx_text_center(ox + ow / 2, oy + 90, subtitle, 17.0f, COL_SILVER, 1);
+    int ow = 760, oh = 280;
+    int ox = (SCREEN_W - ow) / 2;
+    int oy = (SCREEN_H - oh) / 2;
+    gfx_rounded_rect(ox, oy, ow, oh, 22, 0xFF0E0E12, COL_WHITE, 2);
+    gfx_text_center(ox + ow / 2, oy + 52, title, 28.0f, COL_WHITE, 1);
+    gfx_text_center(ox + ow / 2, oy + 88, subtitle, 17.0f, COL_SILVER, 1);
 
     char fn[64]; snprintf(fn, sizeof(fn), "%.52s", detail ? detail : "");
-    gfx_text_center(ox + ow / 2, oy + 128, fn, 19.0f, COL_WHITE, 1);
+    gfx_text_center(ox + ow / 2, oy + 126, fn, 18.5f, COL_WHITE, 1);
 
-    if (pct >= 0) gfx_progress_bar(ox + 60, oy + 158, ow - 120, 20, pct, COL_WHITE);
-    gfx_text_center(ox + ow / 2, oy + 224, "Mohon tunggu, jangan cabut hardisk atau matikan PS3...", 15.0f, COL_SILVER, 0);
+    if (pct >= 0) {
+        gfx_progress_bar(ox + 56, oy + 152, ow - 112, 24, pct, COL_GREEN);
+        char ptxt[16];
+        snprintf(ptxt, sizeof(ptxt), "%d%%", pct > 100 ? 100 : pct);
+        gfx_text_center(ox + ow / 2, oy + 202, ptxt, 18.0f, COL_GREEN, 1);
+    } else {
+        gfx_progress_bar(ox + 56, oy + 156, ow - 112, 18, 100, COL_DARK_GRAY);
+    }
+    gfx_text_center(ox + ow / 2, oy + 244, "Mohon tunggu sampai selesai, jangan cabut hardisk atau matikan PS3...", 14.5f, COL_SILVER, 0);
     gfx_flip();
 }
 
@@ -2485,7 +2649,7 @@ int main(int argc, char *argv[]) {
     hdd_health_read(&g_hdd_health);
     g_hdd_health_loaded = 1;
     refresh_usb_header_status();
-    uint64_t hold_start = 0, last_rep = 0, last_usb_check = now_ms(), last_sys_check = now_ms(), last_hdd_check = now_ms();
+    uint64_t hold_start = 0, last_rep = 0, last_input_ms = now_ms(), last_usb_check = now_ms(), last_sys_check = now_ms(), last_hdd_check = now_ms();
     int dirty = 1;
     int last_min = -1;
 
@@ -2526,6 +2690,7 @@ int main(int argc, char *argv[]) {
                 last_rep = t;
             }
         }
+        if (btn) last_input_ms = t;
         prev = btn;
 
         if ((t - last_sys_check) >= 1000 && !g_xmb_open) {
@@ -2759,9 +2924,8 @@ int main(int argc, char *argv[]) {
         struct tm *tmv = localtime(&nt);
         if (tmv && tmv->tm_min != last_min) { last_min = tmv->tm_min; dirty = 1; }
 
-        /* Zero-lag background loader: muat 1 cover terlihat per frame idle, lalu hitung 1 ukuran game per frame idle */
-        if (!dirty && g_focus == 0 && !g_xmb_open && !btn && g_entry_count > 0) {
-            int did_cover = 0;
+        /* Zero-lag cover loader: hanya decode 1 cover setelah tombol berhenti >= 250 ms agar scroll 60 FPS tanpa lag! */
+        if (!dirty && g_focus == 0 && !g_xmb_open && !btn && g_entry_count > 0 && (t - last_input_ms) >= 250ULL) {
             for (int i = g_entry_scroll; i < g_entry_scroll + VISIBLE_ROWS && i < g_entry_count; i++) {
                 char ck[MAX_PATH_LEN], cp[MAX_PATH_LEN], ct[16];
                 int cdir = 0, cached = 0;
@@ -2769,23 +2933,7 @@ int main(int argc, char *argv[]) {
                 gfx_peek_cover(ck, &cached);
                 if (!cached) {
                     if (gfx_load_cover_item(ck, cp, ct, cdir) != NULL) dirty = 1;
-                    did_cover = 1;
                     break;
-                }
-            }
-            if (!did_cover && g_games_mode) {
-                int next_idx = -1;
-                for (int i = g_entry_scroll; i < g_entry_scroll + VISIBLE_ROWS && i < g_game_count; i++) {
-                    if (!g_games[i].size_known) { next_idx = i; break; }
-                }
-                if (next_idx < 0) {
-                    for (int i = 0; i < g_game_count; i++) {
-                        if (!g_games[i].size_known) { next_idx = i; break; }
-                    }
-                }
-                if (next_idx >= 0) {
-                    ensure_game_size_computed(next_idx);
-                    dirty = 1;
                 }
             }
         }
