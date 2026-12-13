@@ -119,6 +119,7 @@ static CopySummary g_copy_summary;
 static char          g_info_modal_title[64] = "";
 static char          g_info_modal_msg[160] = "";
 static int           g_last_copy_to_game = 0;
+static uint64_t      g_hdd_total         = 0;
 static uint64_t      g_hdd_free          = 0;
 static uint64_t      g_cur_dev_total     = 0;
 static uint64_t      g_cur_dev_free      = 0;
@@ -235,7 +236,7 @@ static int get_file_icon(const FileEntry *e, char *badge_out) {
 }
 
 static void refresh_disk_space(void) {
-    fs_get_disk_space("/dev_hdd0/", NULL, &g_hdd_free);
+    fs_get_disk_space("/dev_hdd0/", &g_hdd_total, &g_hdd_free);
     if (g_cur_path[0] == '@' || strncmp(g_cur_path, "/dev_hdd0", 9) == 0) {
         g_cur_dev_total = 0;
         g_cur_dev_free  = g_hdd_free;
@@ -684,7 +685,7 @@ static void draw_main_ui(void) {
     int right_edge = SCREEN_W - PAD_X;
     gfx_text_right(right_edge, PAD_Y + 25, clk, 26.0f, COL_WHITE, 1);
     gfx_rounded_rect(right_edge - 178, PAD_Y + 2, 82, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
-    gfx_text_center(right_edge - 137, PAD_Y + 21, "v6.7", 13.5f, COL_WHITE, 1);
+    gfx_text_center(right_edge - 137, PAD_Y + 21, "v6.8", 13.5f, COL_WHITE, 1);
 
     /* Baris 1 Header (realtime): CPU, RSX, FAN %, Play Time */
     uint32_t up_sec = (g_start_ms > 0) ? (uint32_t)((now_ms() - g_start_ms) / 1000ULL) : 0;
@@ -701,18 +702,32 @@ static void draw_main_ui(void) {
     gfx_text_right(right_edge - 194, PAD_Y + 21, top_sys, 14.0f, COL_WHITE, 1);
 
     /* Baris 2 Header (realtime): Pill Kesehatan HDD + HDD0 Sisa, USB Sisa, RAM, Mode PS3HEN/CFW */
-    char sub_r[180], s_hfree[24], s_ufree[24], s_ram[24];
+    char sub_r[200], s_hfree[24], s_hcap[24], s_ufree[24], s_ram[24];
     format_bytes_str(g_hdd_free, s_hfree, sizeof(s_hfree));
+    if (g_hdd_health.capacity_bytes > 0) {
+        uint64_t gb_dec = (g_hdd_health.capacity_bytes + 500000000ULL) / 1000000000ULL;
+        if (gb_dec >= 950ULL && gb_dec <= 1050ULL)      snprintf(s_hcap, sizeof(s_hcap), "1TB");
+        else if (gb_dec >= 1000ULL)                     snprintf(s_hcap, sizeof(s_hcap), "%.1fTB", (double)gb_dec / 1000.0);
+        else                                            snprintf(s_hcap, sizeof(s_hcap), "%lluGB", (unsigned long long)gb_dec);
+    } else if (g_hdd_total > 0) {
+        format_bytes_str(g_hdd_total, s_hcap, sizeof(s_hcap));
+    } else {
+        s_hcap[0] = '\0';
+    }
+    char hdd_disp[56];
+    if (s_hcap[0]) snprintf(hdd_disp, sizeof(hdd_disp), "%s / %s", s_hfree, s_hcap);
+    else           snprintf(hdd_disp, sizeof(hdd_disp), "%s", s_hfree);
+
     format_bytes_str(g_sysinfo.free_ram_bytes, s_ram, sizeof(s_ram));
     const char *fw_mode = g_sysinfo.is_hen ? "PS3HEN" : "CFW/CEX";
     int on_usb = (g_cur_path[0] != '@' && strncmp(g_cur_path, "/dev_hdd0", 9) != 0);
     if (on_usb && g_cur_dev_free > 0) {
         format_bytes_str(g_cur_dev_free, s_ufree, sizeof(s_ufree));
         snprintf(sub_r, sizeof(sub_r), "HDD0: %s  |  USB: %s  |  RAM: %s  |  %s",
-                 s_hfree, s_ufree, s_ram, fw_mode);
+                 hdd_disp, s_ufree, s_ram, fw_mode);
     } else {
         snprintf(sub_r, sizeof(sub_r), "HDD0: %s  |  RAM: %s  |  %s  |  NTFS: %d",
-                 s_hfree, s_ram, fw_mode, fs_get_ntfs_count());
+                 hdd_disp, s_ram, fw_mode, fs_get_ntfs_count());
     }
     gfx_text_right(right_edge, PAD_Y + 47, sub_r, 13.5f, COL_SILVER, 0);
 
