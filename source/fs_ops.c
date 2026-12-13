@@ -856,6 +856,7 @@ static int df_open_write(DirectFile *df, const char *path) {
 #ifdef __lv2ppu__
     s32 fd = -1;
     if (sysLv2FsOpen(path, SYS_O_WRONLY | SYS_O_CREAT | SYS_O_TRUNC, &fd, 0777, NULL, 0) != 0) return -1;
+    sysLv2FsChmod(path, 0777);
     df->fd = (int)fd;
     return 0;
 #else
@@ -1088,10 +1089,30 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
         }
 
         int num_parts = (abs_parts >= 2) ? abs_parts : 1;
+        DirectFile first_in;
+        first_in.use_ntfs = 0;
+        first_in.fd = -1;
+        int first_in_opened = 0;
+        if (num_parts == 1) {
+            if (df_open_read(&first_in, task->src_path) != 0) {
+                if (err_out) snprintf(err_out, err_len, "Gagal buka file sumber: %.80s", disp_name);
+                df_close(&f_out);
+                fs_delete_recursive(task->dst_path);
+                result = -2; break;
+            }
+            first_in_opened = 1;
+#ifdef __lv2ppu__
+            if (prog.current_file_size == 0 && !first_in.use_ntfs && first_in.fd >= 0) {
+                sysFSStat fst;
+                if (sysLv2FsFStat((s32)first_in.fd, &fst) == 0) prog.current_file_size = (uint64_t)fst.st_size;
+            }
+#endif
+        }
 
 #ifdef __lv2ppu__
-        int use_async = (async_ready && (prog.current_file_size == 0 || prog.current_file_size > (256ULL * 1024ULL))) ? 1 : 0;
-        int in_flight = 0;
+        /* File kecil <= 256 KB (PARAM.SFO, ICON0.PNG, LIC.DAT) ditulis langsung sinkron;
+         * file besar / split-merge pakai 4x2MB async writer. */
+        int use_async = (async_ready && (abs_parts >= 2 || prog.current_file_size > (256ULL * 1024ULL))) ? 1 : 0;
         if (use_async) {
             wctx.err   = 0;
             wctx.f_out = &f_out;
@@ -1100,23 +1121,22 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
 #endif
 
         for (int p = 0; p < num_parts; p++) {
-            char cur_src[MAX_PATH_LEN];
-            if (abs_parts >= 2 && split_fmt == 3)      snprintf(cur_src, sizeof(cur_src), "%s.666%02d", task->src_path, p);
-            else if (abs_parts >= 2 && split_fmt == 2) snprintf(cur_src, sizeof(cur_src), "%s.%02d", task->src_path, p);
-            else if (abs_parts >= 2 && split_fmt == 1) snprintf(cur_src, sizeof(cur_src), "%s.%d", task->src_path, p);
-            else                                       snprintf(cur_src, sizeof(cur_src), "%s", task->src_path);
-
             DirectFile f_in;
-            if (df_open_read(&f_in, cur_src) != 0) {
-                if (err_out) snprintf(err_out, err_len, "Gagal buka part %d: %.80s", p, disp_name);
-                result = -2; break;
+            if (p == 0 && first_in_opened) {
+                f_in = first_in;
+                first_in_opened = 0;
+            } else {
+                char cur_src[MAX_PATH_LEN];
+                if (abs_parts >= 2 && split_fmt == 3)      snprintf(cur_src, sizeof(cur_src), "%s.666%02d", task->src_path, p);
+                else if (abs_parts >= 2 && split_fmt == 2) snprintf(cur_src, sizeof(cur_src), "%s.%02d", task->src_path, p);
+                else if (abs_parts >= 2 && split_fmt == 1) snprintf(cur_src, sizeof(cur_src), "%s.%d", task->src_path, p);
+                else                                       snprintf(cur_src, sizeof(cur_src), "%s", task->src_path);
+
+                if (df_open_read(&f_in, cur_src) != 0) {
+                    if (err_out) snprintf(err_out, err_len, "Gagal buka part %d: %.80s", p, disp_name);
+                    result = -2; break;
+                }
             }
-#ifdef __lv2ppu__
-            if (prog.current_file_size == 0 && !f_in.use_ntfs && f_in.fd >= 0) {
-                sysFSStat fst;
-                if (sysLv2FsFStat((s32)f_in.fd, &fst) == 0) prog.current_file_size = (uint64_t)fst.st_size;
-            }
-#endif
 
             ssize_t nread = 0;
             for (;;) {
@@ -1137,7 +1157,6 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
                         sysEventPortSend(wctx.p_free, (u64)slot, 0, 0);
                         break;
                     }
-                    in_flight++;
                     sysEventPortSend(wctx.p_write, WR_CMD_WRITE, (u64)slot, (u64)nread);
                 } else
 #endif
@@ -1202,14 +1221,20 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
 
 #ifdef __lv2ppu__
         if (use_async) {
-            /* Tunggu semua slot yang sedang ditulis selesai sebelum menutup f_out */
-            while (in_flight > 0) {
+            /* Tahan SEMUA RING_SLOTS token di array lokal sampai seluruh slot selesai ditulis
+             * oleh copy_writer_thread, baru lepaskan f_out dan kembalikan token ke q_free. */
+            int held[RING_SLOTS];
+            int got = 0;
+            while (got < RING_SLOTS) {
                 sys_event_t fev;
                 if (sysEventQueueReceive(wctx.q_free, &fev, 0) != 0) break;
-                sysEventPortSend(wctx.p_free, fev.data_1, 0, 0);
-                in_flight--;
+                held[got++] = (int)fev.data_1;
             }
             wctx.f_out = NULL;
+            __sync_synchronize();
+            for (int k = 0; k < got; k++) {
+                sysEventPortSend(wctx.p_free, (u64)held[k], 0, 0);
+            }
             if (result == 0 && wctx.err != 0) {
                 if (err_out) snprintf(err_out, err_len, "Gagal menulis ke HDD (ruang penuh / I/O error)");
                 result = wctx.err;
