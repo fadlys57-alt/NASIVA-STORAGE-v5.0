@@ -687,7 +687,7 @@ static void draw_main_ui(void) {
     int right_edge = SCREEN_W - PAD_X;
     gfx_text_right(right_edge, PAD_Y + 25, clk, 26.0f, COL_WHITE, 1);
     gfx_rounded_rect(right_edge - 178, PAD_Y + 2, 82, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
-    gfx_text_center(right_edge - 137, PAD_Y + 21, "v6.9.6", 13.5f, COL_WHITE, 1);
+    gfx_text_center(right_edge - 137, PAD_Y + 21, "v6.9.7", 13.5f, COL_WHITE, 1);
 
     /* Baris 1 Header (realtime): CPU, RSX, FAN %, Play Time, Total Nyala & Mati Paksa */
     uint32_t up_sec = (g_start_ms > 0) ? (uint32_t)((now_ms() - g_start_ms) / 1000ULL) : 0;
@@ -727,26 +727,26 @@ static void draw_main_ui(void) {
         s_hcap[0] = '\0';
     }
     char cap_pill[64];
-    if (s_hcap[0]) snprintf(cap_pill, sizeof(cap_pill), "Kapasitas: %s  |  Sisa: %s", s_hcap, s_hfree);
+    if (s_hcap[0]) snprintf(cap_pill, sizeof(cap_pill), "Kapasitas: %s | Sisa: %s", s_hcap, s_hfree);
     else           snprintf(cap_pill, sizeof(cap_pill), "Sisa: %s", s_hfree);
 
-    format_bytes_str(g_sysinfo.free_ram_bytes, s_ram, sizeof(s_ram));
-    const char *fw_mode = g_sysinfo.is_hen ? "PS3HEN" : "CFW/CEX";
+    uint32_t ram_mb = (uint32_t)(g_sysinfo.free_ram_bytes / (1024ULL * 1024ULL));
+    snprintf(s_ram, sizeof(s_ram), "%uMB", ram_mb);
+    const char *fw_mode = g_sysinfo.is_hen ? "PS3HEN" : "CFW";
     int on_usb = (g_cur_path[0] != '@' && strncmp(g_cur_path, "/dev_hdd0", 9) != 0);
     if (on_usb && g_cur_dev_free > 0) {
         format_bytes_str(g_cur_dev_free, s_ufree, sizeof(s_ufree));
-        snprintf(sub_r, sizeof(sub_r), "Sisa USB: %s  |  RAM: %s  |  %s",
+        snprintf(sub_r, sizeof(sub_r), "Sisa USB: %s | RAM: %s | %s",
                  s_ufree, s_ram, fw_mode);
     } else {
-        snprintf(sub_r, sizeof(sub_r), "RAM: %s  |  %s  |  NTFS: %d",
+        snprintf(sub_r, sizeof(sub_r), "RAM: %s | %s | NTFS: %d",
                  s_ram, fw_mode, fs_get_ntfs_count());
     }
-    gfx_text_right(right_edge, PAD_Y + 46, sub_r, 12.5f, COL_SILVER, 0);
 
     /* Pill Kesehatan HDD Internal Realtime di Header (sebelah kiri baris info storage) */
     char hdd_pill[80];
     uint32_t hp_col = COL_SILVER, hp_bg = COL_DARK_GRAY, hp_bdr = COL_CARD_BDR;
-    const char *drv_t = g_hdd_health.is_ssd ? "SSD INTERNAL PS3" : "HDD INTERNAL PS3";
+    const char *drv_t = g_hdd_health.is_ssd ? "SSD INTERNAL" : "HDD INTERNAL";
     if (g_hdd_health.smart_ok && g_hdd_health.health_pct >= 0) {
         if (g_hdd_health.status == HDD_STATUS_FAIL) {
             hp_col = COL_RED; hp_bg = COL_RED_BG; hp_bdr = COL_RED;
@@ -783,7 +783,7 @@ static void draw_main_ui(void) {
                 snprintf(hdd_pill, sizeof(hdd_pill), "%s %d%% SEHAT", drv_t, g_hdd_health.health_pct);
         }
     } else {
-        snprintf(hdd_pill, sizeof(hdd_pill), "HDD INTERNAL PS3: Belum Dicek");
+        snprintf(hdd_pill, sizeof(hdd_pill), "HDD INTERNAL: Belum Dicek");
     }
     /* Pill Status Koneksi USB (Sempurna / Cukup / Lambat / Tidak Ada) */
     char usb_pill[64];
@@ -805,28 +805,38 @@ static void draw_main_ui(void) {
     }
 
     /* Susun sejajar rapi kiri-ke-kanan: [Kondisi HDD Internal] [Kapasitas | Sisa]  [Status USB]  Sisa USB / RAM / FW */
-    int sub_w  = gfx_text_width(sub_r, 12.5f, 0);
-    int up_w   = gfx_text_width(usb_pill, 11.5f, 1) + 18;
-    if (up_w < 104) up_w = 104;
-    int cap_w  = gfx_text_width(cap_pill, 11.5f, 1) + 18;
-    if (cap_w < 120) cap_w = 120;
-    int hp_w   = gfx_text_width(hdd_pill, 11.5f, 1) + 18;
-    if (hp_w < 120) hp_w = 120;
+    int sub_w  = gfx_text_width(sub_r, 11.5f, 0);
+    int up_w   = gfx_text_width(usb_pill, 11.0f, 1) + 16;
+    if (up_w < 96) up_w = 96;
+    int cap_w  = gfx_text_width(cap_pill, 11.0f, 1) + 16;
+    if (cap_w < 110) cap_w = 110;
+    int hp_w   = gfx_text_width(hdd_pill, 11.0f, 1) + 16;
+    if (hp_w < 110) hp_w = 110;
 
-    int up_x  = right_edge - sub_w - 10 - up_w;
-    int cap_x = up_x - 12 - cap_w;
+    int up_x  = right_edge - sub_w - 8 - up_w;
+    int cap_x = up_x - 8 - cap_w;
     int hp_x  = cap_x - 6 - hp_w;
-    if (hp_x >= 280) {
+    /* Fallback otomatis bila teks kanan terlalu panjang agar pill HDD INTERNAL tidak pernah hilang */
+    if (hp_x < 280) {
+        if (on_usb && g_cur_dev_free > 0) snprintf(sub_r, sizeof(sub_r), "Sisa USB: %s | %s", s_ufree, fw_mode);
+        else                              snprintf(sub_r, sizeof(sub_r), "%s | NTFS: %d", fw_mode, fs_get_ntfs_count());
+        sub_w = gfx_text_width(sub_r, 11.5f, 0);
+        up_x  = right_edge - sub_w - 8 - up_w;
+        cap_x = up_x - 8 - cap_w;
+        hp_x  = cap_x - 6 - hp_w;
+    }
+    gfx_text_right(right_edge, PAD_Y + 46, sub_r, 11.5f, COL_SILVER, 0);
+    if (hp_x >= 265) {
         gfx_rounded_rect(hp_x, PAD_Y + 31, hp_w, 22, 11, hp_bg, hp_bdr, 1);
-        gfx_text_center(hp_x + hp_w / 2, PAD_Y + 46, hdd_pill, 11.5f, hp_col, 1);
+        gfx_text_center(hp_x + hp_w / 2, PAD_Y + 46, hdd_pill, 11.0f, hp_col, 1);
     }
-    if (cap_x >= 280) {
+    if (cap_x >= 265) {
         gfx_rounded_rect(cap_x, PAD_Y + 31, cap_w, 22, 11, COL_DARK_GRAY, COL_CARD_BDR, 1);
-        gfx_text_center(cap_x + cap_w / 2, PAD_Y + 46, cap_pill, 11.5f, COL_WHITE, 1);
+        gfx_text_center(cap_x + cap_w / 2, PAD_Y + 46, cap_pill, 11.0f, COL_WHITE, 1);
     }
-    if (up_x >= 280) {
+    if (up_x >= 265) {
         gfx_rounded_rect(up_x, PAD_Y + 31, up_w, 22, 11, up_bg, up_bdr, 1);
-        gfx_text_center(up_x + up_w / 2, PAD_Y + 46, usb_pill, 11.5f, up_col, 1);
+        gfx_text_center(up_x + up_w / 2, PAD_Y + 46, usb_pill, 11.0f, up_col, 1);
     }
 
     /* --- LEFT SIDEBAR (DEVICES) --- */
