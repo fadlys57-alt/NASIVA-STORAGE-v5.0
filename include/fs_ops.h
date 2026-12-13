@@ -155,6 +155,11 @@ typedef struct {
     int      fan_pct;
     int      is_hen;
     uint64_t free_ram_bytes;
+    int      syscon_ok;
+    uint32_t total_runtime_sec;
+    uint32_t bringup_count;
+    uint32_t shutdown_count;
+    uint32_t improper_shutdowns;
 } Ps3SysInfo;
 
 void fs_get_ps3_sysinfo(Ps3SysInfo *info);

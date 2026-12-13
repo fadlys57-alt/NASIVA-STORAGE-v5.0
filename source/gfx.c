@@ -45,6 +45,8 @@ static int       g_needs_scale = 0;
  */
 static uint32_t *g_backbuf   = NULL;
 static uint32_t *g_bg_cache  = NULL;
+static uint32_t  g_app_logo[48 * 48];
+static int       g_app_logo_loaded = 0;
 static uint32_t *g_scale_buf = NULL;
 static uint16_t *g_sx0 = NULL, *g_sx1 = NULL, *g_wx = NULL;
 static uint16_t *g_sy0 = NULL, *g_sy1 = NULL, *g_wy = NULL;
@@ -266,6 +268,85 @@ void gfx_shutdown(void) {
     if (g_bg_cache) { free(g_bg_cache); g_bg_cache = NULL; }
     if (g_backbuf)  { free(g_backbuf);  g_backbuf  = NULL; }
     if (g_ctx) { gcmSetWaitFlip(g_ctx); rsxFinish(g_ctx, 1); }
+}
+
+void gfx_load_branding(const char *bg_path, const char *logo_path) {
+#ifdef USE_STB_IMAGE
+    if (bg_path && bg_path[0] && g_bg_cache) {
+        size_t flen = 0;
+        unsigned char *raw = fs_read_small_file(bg_path, 2 * 1024 * 1024, &flen);
+        if (raw && flen > 0) {
+            int iw = 0, ih = 0, ch = 0;
+            unsigned char *rgba = stbi_load_from_memory(raw, (int)flen, &iw, &ih, &ch, 4);
+            free(raw);
+            if (rgba && iw > 0 && ih > 0) {
+                for (int y = 0; y < SCREEN_H; y++) {
+                    int sy = (y * ih) / SCREEN_H;
+                    uint32_t *dst = g_bg_cache + y * SCREEN_W;
+                    const unsigned char *srow = rgba + (size_t)sy * (size_t)iw * 4;
+                    for (int x = 0; x < SCREEN_W; x++) {
+                        int sx = (x * iw) / SCREEN_W;
+                        const unsigned char *p = srow + (size_t)sx * 4;
+                        dst[x] = 0xFF000000U | ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | (uint32_t)p[2];
+                    }
+                }
+                stbi_image_free(rgba);
+            } else if (rgba) {
+                stbi_image_free(rgba);
+            }
+        } else if (raw) {
+            free(raw);
+        }
+    }
+    if (logo_path && logo_path[0]) {
+        size_t flen = 0;
+        unsigned char *raw = fs_read_small_file(logo_path, 512 * 1024, &flen);
+        if (raw && flen > 0) {
+            int iw = 0, ih = 0, ch = 0;
+            unsigned char *rgba = stbi_load_from_memory(raw, (int)flen, &iw, &ih, &ch, 4);
+            free(raw);
+            if (rgba && iw > 0 && ih > 0) {
+                for (int y = 0; y < 48; y++) {
+                    int sy = (y * ih) / 48;
+                    for (int x = 0; x < 48; x++) {
+                        int sx = (x * iw) / 48;
+                        const unsigned char *p = rgba + ((size_t)sy * (size_t)iw + (size_t)sx) * 4;
+                        g_app_logo[y * 48 + x] = ((uint32_t)p[3] << 24) | ((uint32_t)p[0] << 16) |
+                                                 ((uint32_t)p[1] << 8)  | (uint32_t)p[2];
+                    }
+                }
+                g_app_logo_loaded = 1;
+                stbi_image_free(rgba);
+            } else if (rgba) {
+                stbi_image_free(rgba);
+            }
+        } else if (raw) {
+            free(raw);
+        }
+    }
+#else
+    (void)bg_path; (void)logo_path;
+#endif
+}
+
+int gfx_draw_app_logo(int x, int y, int size) {
+    if (!g_app_logo_loaded || size <= 0) return 0;
+    for (int row = 0; row < size; row++) {
+        int dy = y + row;
+        if (dy < 0 || dy >= SCREEN_H) continue;
+        int sy = (row * 48) / size;
+        uint32_t *dst = g_backbuf + dy * SCREEN_W;
+        for (int col = 0; col < size; col++) {
+            int dx = x + col;
+            if (dx < 0 || dx >= SCREEN_W) continue;
+            int sx = (col * 48) / size;
+            uint32_t px = g_app_logo[sy * 48 + sx];
+            uint8_t a = (uint8_t)(px >> 24);
+            if (a == 255) dst[dx] = 0xFF000000U | (px & 0x00FFFFFFU);
+            else if (a > 0) blend_px(&dst[dx], px, a);
+        }
+    }
+    return 1;
 }
 
 void gfx_draw_bg(void) {

@@ -670,8 +670,10 @@ static void draw_main_ui(void) {
     gfx_draw_bg();
 
     /* --- TOP HEADER --- */
-    gfx_rounded_rect(PAD_X, PAD_Y, 48, 48, 12, COL_WHITE, 0, 0);
-    gfx_draw_icon(PAD_X + 9, PAD_Y + 9, 30, ICON_FOLDER, NULL, 1);
+    if (!gfx_draw_app_logo(PAD_X, PAD_Y, 48)) {
+        gfx_rounded_rect(PAD_X, PAD_Y, 48, 48, 12, COL_WHITE, 0, 0);
+        gfx_draw_icon(PAD_X + 9, PAD_Y + 9, 30, ICON_FOLDER, NULL, 1);
+    }
 
     gfx_text_ttf(PAD_X + 62, PAD_Y + 26, "NASIVA STORAGE", 28.0f, COL_WHITE, 1);
     gfx_text_ttf(PAD_X + 64, PAD_Y + 46, "nasivabekasi.com  |  2026", 15.0f, COL_SILVER, 0);
@@ -685,21 +687,31 @@ static void draw_main_ui(void) {
     int right_edge = SCREEN_W - PAD_X;
     gfx_text_right(right_edge, PAD_Y + 25, clk, 26.0f, COL_WHITE, 1);
     gfx_rounded_rect(right_edge - 178, PAD_Y + 2, 82, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
-    gfx_text_center(right_edge - 137, PAD_Y + 21, "v6.8", 13.5f, COL_WHITE, 1);
+    gfx_text_center(right_edge - 137, PAD_Y + 21, "v6.9", 13.5f, COL_WHITE, 1);
 
-    /* Baris 1 Header (realtime): CPU, RSX, FAN %, Play Time */
+    /* Baris 1 Header (realtime): CPU, RSX, FAN %, Play Time, Total Nyala & Mati Paksa */
     uint32_t up_sec = (g_start_ms > 0) ? (uint32_t)((now_ms() - g_start_ms) / 1000ULL) : 0;
-    char top_sys[128];
-    if (g_sysinfo.fan_pct > 0) {
-        snprintf(top_sys, sizeof(top_sys), "CPU: %dC  |  RSX: %dC  |  FAN: %d%%  |  Play: %02u:%02u:%02u",
-                 g_sysinfo.cpu_c, g_sysinfo.rsx_c, g_sysinfo.fan_pct,
-                 up_sec / 3600, (up_sec % 3600) / 60, up_sec % 60);
+    char syscon_str[64];
+    if (g_sysinfo.syscon_ok) {
+        uint64_t tot_sec = (uint64_t)g_sysinfo.total_runtime_sec + (uint64_t)up_sec;
+        uint32_t tot_days = (uint32_t)(tot_sec / 86400ULL);
+        uint32_t tot_hrs  = (uint32_t)((tot_sec % 86400ULL) / 3600ULL);
+        snprintf(syscon_str, sizeof(syscon_str), "Total:%uhr %uj | Mati Paksa:%ux",
+                 tot_days, tot_hrs, g_sysinfo.improper_shutdowns);
     } else {
-        snprintf(top_sys, sizeof(top_sys), "CPU: %dC  |  RSX: %dC  |  Play: %02u:%02u:%02u",
-                 g_sysinfo.cpu_c, g_sysinfo.rsx_c,
-                 up_sec / 3600, (up_sec % 3600) / 60, up_sec % 60);
+        snprintf(syscon_str, sizeof(syscon_str), "Total:- | Mati Paksa:-");
     }
-    gfx_text_right(right_edge - 194, PAD_Y + 21, top_sys, 14.0f, COL_WHITE, 1);
+    char top_sys[192];
+    if (g_sysinfo.fan_pct > 0) {
+        snprintf(top_sys, sizeof(top_sys), "CPU:%dC | RSX:%dC | FAN:%d%% | Play:%02u:%02u:%02u | %s",
+                 g_sysinfo.cpu_c, g_sysinfo.rsx_c, g_sysinfo.fan_pct,
+                 up_sec / 3600, (up_sec % 3600) / 60, up_sec % 60, syscon_str);
+    } else {
+        snprintf(top_sys, sizeof(top_sys), "CPU:%dC | RSX:%dC | Play:%02u:%02u:%02u | %s",
+                 g_sysinfo.cpu_c, g_sysinfo.rsx_c,
+                 up_sec / 3600, (up_sec % 3600) / 60, up_sec % 60, syscon_str);
+    }
+    gfx_text_right(right_edge - 190, PAD_Y + 21, top_sys, 13.0f, COL_WHITE, 1);
 
     /* Baris 2 Header (realtime): Pill Kesehatan HDD + HDD0 Sisa, USB Sisa, RAM, Mode PS3HEN/CFW */
     char sub_r[200], s_hfree[24], s_hcap[24], s_ufree[24], s_ram[24];
@@ -1277,10 +1289,20 @@ static void draw_main_ui(void) {
             gfx_text_right(col_x + gw - 16, row_y + 24, vbuf, 16.0f, bad ? COL_RED : COL_WHITE, 1);
         }
 
-        /* Diagnosis untuk Pelanggan */
+        /* Diagnosis untuk Pelanggan + Ringkasan SYSCON PS3 */
         int dy = oy + 320;
         gfx_rounded_rect(ox + 32, dy, ow - 64, 58, 12, COL_PATH_BG, COL_CARD_BDR, 1);
         gfx_text_ttf(ox + 48, dy + 23, "Analisa Kondisi Hardisk:", 13.5f, COL_SILVER, 1);
+        if (g_sysinfo.syscon_ok) {
+            uint32_t up_now = (g_start_ms > 0) ? (uint32_t)((now_ms() - g_start_ms) / 1000ULL) : 0;
+            uint64_t tot_sec = (uint64_t)g_sysinfo.total_runtime_sec + (uint64_t)up_now;
+            char sc_rep[96];
+            snprintf(sc_rep, sizeof(sc_rep), "Total Nyala PS3: %u hari %u jam  |  Mati Paksa: %ux (ON:%u / OFF:%u)",
+                     (uint32_t)(tot_sec / 86400ULL), (uint32_t)((tot_sec % 86400ULL) / 3600ULL),
+                     g_sysinfo.improper_shutdowns, g_sysinfo.bringup_count, g_sysinfo.shutdown_count);
+            uint32_t sc_col = (g_sysinfo.improper_shutdowns >= 25) ? COL_YELLOW : COL_LIGHT;
+            gfx_text_right(ox + ow - 48, dy + 23, sc_rep, 13.5f, sc_col, 1);
+        }
         gfx_text_ttf(ox + 48, dy + 45, g_hdd_health.note, 15.5f, COL_WHITE, 1);
 
         /* Box Tes Kecepatan HDD Internal */
@@ -2642,6 +2664,8 @@ int main(int argc, char *argv[]) {
 
     gfx_load_fonts("/dev_hdd0/game/NASIVA001/USRDIR/fonts/DejaVuSans.ttf",
                    "/dev_hdd0/game/NASIVA001/USRDIR/fonts/DejaVuSans-Bold.ttf");
+    gfx_load_branding("/dev_hdd0/game/NASIVA001/USRDIR/bg.png",
+                      "/dev_hdd0/game/NASIVA001/USRDIR/logo.png");
 
     /* Tampilkan splash screen langsung < 0.2 detik agar tidak layar hitam lama saat startup */
     gfx_draw_bg();

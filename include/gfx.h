@@ -43,6 +43,8 @@
 int  gfx_init(void);
 void gfx_shutdown(void);
 void gfx_load_fonts(const char *regular_path, const char *bold_path);
+void gfx_load_branding(const char *bg_path, const char *logo_path);
+int  gfx_draw_app_logo(int x, int y, int size);
 
 void gfx_draw_bg(void);
 void gfx_rect(int x, int y, int w, int h, uint32_t color);

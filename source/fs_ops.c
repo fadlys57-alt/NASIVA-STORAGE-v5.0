@@ -1768,5 +1768,32 @@ void fs_get_ps3_sysinfo(Ps3SysInfo *info) {
     struct { u32 total; u32 avail; } minfo = { 0, 0 };
     { lv2syscall1(352, (u64)&minfo); }
     info->free_ram_bytes = (uint64_t)minfo.avail;
+
+    /* Total waktu nyala PS3 & jumlah mati paksa via SYSCON syscall 391 (0x187, sys_sm_request_be_count).
+     * Dibaca sekali lalu di-cache agar tidak membebani SYSCON setiap detik. */
+    static int      s_be_init = 0;
+    static int      s_be_ok   = 0;
+    static uint32_t s_be_runtime = 0;
+    static uint32_t s_be_on      = 0;
+    static uint32_t s_be_off     = 0;
+    if (!s_be_init) {
+        s_be_init = 1;
+        s32 arg_1 = 0, total_time_sec = 0, power_on_ctr = 0, power_off_ctr = 0;
+        lv2syscall4(391, (u64)&arg_1, (u64)&total_time_sec, (u64)&power_on_ctr, (u64)&power_off_ctr);
+        s32 ret = (s32)p1;
+        if (ret == 0 && ((uint32_t)total_time_sec > 0 || power_on_ctr > 0 || power_off_ctr > 0)) {
+            s_be_ok      = 1;
+            s_be_runtime = (uint32_t)total_time_sec;
+            s_be_on      = (power_on_ctr > 0) ? (uint32_t)power_on_ctr : 0;
+            s_be_off     = (power_off_ctr > 0) ? (uint32_t)power_off_ctr : 0;
+        }
+    }
+    if (s_be_ok) {
+        info->syscon_ok          = 1;
+        info->total_runtime_sec  = s_be_runtime;
+        info->bringup_count      = s_be_on;
+        info->shutdown_count     = s_be_off;
+        info->improper_shutdowns = (s_be_on > s_be_off) ? (s_be_on - s_be_off) : 0;
+    }
 #endif
 }
