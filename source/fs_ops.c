@@ -976,6 +976,7 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
                           char *err_out, size_t err_len) {
     if (err_out && err_len > 0) err_out[0] = '\0';
     if (summary_out) memset(summary_out, 0, sizeof(*summary_out));
+    int verified_cnt = 0;
 
     size_t chunk_sz = ASYNC_CHUNK_SIZE;
     uint8_t *ring[RING_SLOTS] = { NULL, NULL, NULL, NULL };
@@ -1173,6 +1174,10 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
             break;
         }
 
+        if (task->file_size == 0 || prog.current_file_copied == task->file_size) {
+            verified_cnt++;
+        }
+
         if (summary_out && summary_out->count < MAX_COPY_SUMMARY) {
             CopySummaryItem *si = &summary_out->items[summary_out->count++];
             snprintf(si->name, sizeof(si->name), "%.250s", disp_name);
@@ -1186,9 +1191,11 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
         double tot_el = get_time_sec() - batch_start;
         uint64_t final_bytes = (prog.total_copied > total_bytes) ? prog.total_copied : total_bytes;
         if (summary_out) {
-            summary_out->total_bytes = final_bytes;
-            summary_out->total_sec   = (uint32_t)(tot_el + 0.5);
-            summary_out->avg_mbps    = (tot_el > 0.05) ? ((double)final_bytes / tot_el) / (1024.0 * 1024.0) : 0.0;
+            summary_out->total_bytes    = final_bytes;
+            summary_out->total_sec      = (uint32_t)(tot_el + 0.5);
+            summary_out->avg_mbps       = (tot_el > 0.05) ? ((double)final_bytes / tot_el) / (1024.0 * 1024.0) : 0.0;
+            summary_out->total_tasks    = task_count;
+            summary_out->verified_files = verified_cnt;
         }
         if (on_progress) on_progress(&prog, userdata);
     }
@@ -1546,6 +1553,105 @@ int fs_scan_installed_games(const char *hdd_root, InstalledGame *games, int max_
 
     free(entries);
     if (count > 1) qsort(games, (size_t)count, sizeof(InstalledGame), cmp_installed_games);
+    return count;
+}
+
+static int cmp_junk_desc(const void *a, const void *b) {
+    const JunkItem *ja = (const JunkItem *)a;
+    const JunkItem *jb = (const JunkItem *)b;
+    if (jb->size > ja->size) return 1;
+    if (jb->size < ja->size) return -1;
+    return strcasecmp(ja->label, jb->label);
+}
+
+int fs_scan_junk_items(const char *hdd_root, JunkItem *items, int max_items) {
+    if (!hdd_root || !items || max_items <= 0) return 0;
+    int count = 0;
+
+    FileEntry *entries = (FileEntry *)calloc(MAX_ENTRIES, sizeof(FileEntry));
+    if (!entries) return 0;
+
+    /* 1. Sisa file .PKG di /dev_hdd0/packages (sering memakan puluhan GB setelah instalasi) */
+    char dir_path[MAX_PATH_LEN];
+    join_path(hdd_root, "packages", dir_path, sizeof(dir_path));
+    int n = fs_list_dir(dir_path, entries, MAX_ENTRIES);
+    for (int i = 0; i < n && count < max_items; i++) {
+        if (entries[i].is_dir) continue;
+        size_t nl = strlen(entries[i].name);
+        if (nl < 5 || strcasecmp(entries[i].name + nl - 4, ".pkg") != 0) continue;
+        JunkItem *it = &items[count++];
+        memset(it, 0, sizeof(*it));
+        snprintf(it->label, sizeof(it->label), "%.120s", entries[i].name);
+        strcpy(it->tag, "PKG Sisa");
+        join_path(dir_path, entries[i].name, it->path, sizeof(it->path));
+        it->size       = entries[i].size;
+        it->item_count = 1;
+        it->selected   = 1;
+    }
+
+    /* 2. File sementara (.tmp / .part) di /dev_hdd0/tmp (aman, tidak menyentuh wmtmp/cover) */
+    join_path(hdd_root, "tmp", dir_path, sizeof(dir_path));
+    n = fs_list_dir(dir_path, entries, MAX_ENTRIES);
+    for (int i = 0; i < n && count < max_items; i++) {
+        if (entries[i].is_dir) continue;
+        size_t nl = strlen(entries[i].name);
+        int is_tmp = (nl >= 5 && (strcasecmp(entries[i].name + nl - 4, ".tmp") == 0 ||
+                                  strcasecmp(entries[i].name + nl - 5, ".part") == 0));
+        if (!is_tmp) continue;
+        JunkItem *it = &items[count++];
+        memset(it, 0, sizeof(*it));
+        snprintf(it->label, sizeof(it->label), "%.120s", entries[i].name);
+        strcpy(it->tag, "Temp");
+        join_path(dir_path, entries[i].name, it->path, sizeof(it->path));
+        it->size       = entries[i].size;
+        it->item_count = 1;
+        it->selected   = 1;
+    }
+
+    /* 3. Gamedata/Patch Yatim (CATEGORY == "GD" di /dev_hdd0/game yang tidak punya game utamanya lagi) */
+    InstalledGame *games = (InstalledGame *)calloc(MAX_INSTALLED_GAMES, sizeof(InstalledGame));
+    if (games) {
+        int gcnt = fs_scan_installed_games(hdd_root, games, MAX_INSTALLED_GAMES);
+        join_path(hdd_root, "game", dir_path, sizeof(dir_path));
+        n = fs_list_dir(dir_path, entries, MAX_ENTRIES);
+        for (int i = 0; i < n && count < max_items; i++) {
+            if (!entries[i].is_dir) continue;
+            if (strcasecmp(entries[i].name, "NASIVA001") == 0) continue;
+            char full[MAX_PATH_LEN], sfo[MAX_PATH_LEN];
+            join_path(dir_path, entries[i].name, full, sizeof(full));
+            join_path(full, "PARAM.SFO", sfo, sizeof(sfo));
+            if (!fs_path_exists(sfo)) continue;
+
+            char title[128] = "", tid[16] = "", cat[8] = "";
+            if (fs_read_param_sfo(sfo, title, sizeof(title), tid, sizeof(tid), cat, sizeof(cat)) != 0) continue;
+            /* STRICT: hanya kategori "GD" (Game Data/Patch), TIDAK PERNAH sentuh game HG/DG atau homebrew AP */
+            if (strcasecmp(cat, "GD") != 0) continue;
+
+            int matched = 0;
+            for (int g = 0; g < gcnt; g++) {
+                if (games[g].title_id[0] && is_folder_related_to_tid(entries[i].name, games[g].title_id)) {
+                    matched = 1;
+                    break;
+                }
+            }
+            if (matched) continue;
+
+            JunkItem *it = &items[count++];
+            memset(it, 0, sizeof(*it));
+            snprintf(it->label, sizeof(it->label), "%.86s [%.32s]",
+                     title[0] ? title : entries[i].name, entries[i].name);
+            strcpy(it->tag, "Gamedata Yatim");
+            snprintf(it->path, sizeof(it->path), "%s", full);
+            int ic = 0;
+            it->size       = fs_calc_dir_size_and_count(full, &ic);
+            it->item_count = (ic > 0) ? ic : 1;
+            it->selected   = 1;
+        }
+        free(games);
+    }
+
+    free(entries);
+    if (count > 1) qsort(items, (size_t)count, sizeof(JunkItem), cmp_junk_desc);
     return count;
 }
 

@@ -66,7 +66,10 @@ void gfx_progress_bar(int x, int y, int w, int h, int percent, uint32_t fill_col
 void gfx_flip(void);
 void gfx_flip_idle(void);
 
-/* Cache cover art ISO (JPEG/PNG -> 42x42 ARGB) */
+/* Cache cover art Universal (ISO, Game Internal OFW/JB, HDD External -> 42x42 ARGB, zero-lag) */
+const uint32_t *gfx_peek_cover(const char *cache_key, int *is_cached_out);
+const uint32_t *gfx_load_cover_item(const char *cache_key, const char *item_path,
+                                    const char *title_id, int is_dir);
 const uint32_t *gfx_get_iso_cover(const char *dir_path, const char *filename);
 void gfx_clear_cover_cache(void);
 

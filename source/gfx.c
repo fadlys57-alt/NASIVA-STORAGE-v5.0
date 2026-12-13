@@ -69,7 +69,7 @@ static GlyphEntry g_gcache[GLYPH_CACHE_SIZE];
 
 /* Cache Cover Art ISO (42x42 ARGB) agar scroll tetap 60 FPS */
 #define COVER_SIZE       42
-#define COVER_CACHE_MAX  32
+#define COVER_CACHE_MAX  128
 typedef struct {
     int      used;
     int      found;
@@ -521,13 +521,27 @@ void gfx_clear_cover_cache(void) {
     g_cover_next = 0;
 }
 
-const uint32_t *gfx_get_iso_cover(const char *dir_path, const char *filename) {
+const uint32_t *gfx_peek_cover(const char *cache_key, int *is_cached_out) {
+    if (is_cached_out) *is_cached_out = 0;
+    if (!cache_key || !cache_key[0]) return NULL;
 #ifdef USE_STB_IMAGE
-    char key[256];
-    snprintf(key, sizeof(key), "%.250s", filename);
+    for (int i = 0; i < COVER_CACHE_MAX; i++) {
+        if (g_covers[i].used && strcmp(g_covers[i].key, cache_key) == 0) {
+            if (is_cached_out) *is_cached_out = 1;
+            return g_covers[i].found ? g_covers[i].pixels : NULL;
+        }
+    }
+#endif
+    return NULL;
+}
+
+const uint32_t *gfx_load_cover_item(const char *cache_key, const char *item_path,
+                                    const char *title_id, int is_dir) {
+#ifdef USE_STB_IMAGE
+    if (!cache_key || !cache_key[0] || !item_path || !item_path[0]) return NULL;
 
     for (int i = 0; i < COVER_CACHE_MAX; i++) {
-        if (g_covers[i].used && strcmp(g_covers[i].key, key) == 0) {
+        if (g_covers[i].used && strcmp(g_covers[i].key, cache_key) == 0) {
             return g_covers[i].found ? g_covers[i].pixels : NULL;
         }
     }
@@ -536,32 +550,62 @@ const uint32_t *gfx_get_iso_cover(const char *dir_path, const char *filename) {
     g_cover_next = (g_cover_next + 1) % COVER_CACHE_MAX;
     memset(ce, 0, sizeof(*ce));
     ce->used = 1;
-    strncpy(ce->key, key, sizeof(ce->key) - 1);
+    snprintf(ce->key, sizeof(ce->key), "%.250s", cache_key);
 
-    /* Cari cover dari: 1) sebelah ISO, 2) webMAN wmtmp, 3) multiMAN covers, 4) NASIVA covers */
-    char tid[10] = {0};
-    int has_tid = extract_ps3_title_id(filename, tid);
+    char tid[16] = {0};
+    int has_tid = 0;
+    if (title_id && title_id[0]) {
+        snprintf(tid, sizeof(tid), "%.15s", title_id);
+        has_tid = 1;
+    } else {
+        const char *bn = strrchr(item_path, '/');
+        bn = bn ? (bn + 1) : item_path;
+        if (extract_ps3_title_id(bn, tid)) has_tid = 1;
+    }
 
-    char base_name[256];
-    strncpy(base_name, filename, sizeof(base_name) - 1);
-    base_name[sizeof(base_name) - 1] = '\0';
-    char *dot = strrchr(base_name, '.');
-    if (dot) *dot = '\0';
-
-    char candidates[10][MAX_PATH_LEN];
+    char candidates[14][MAX_PATH_LEN];
     int ccnt = 0;
-    size_t dl = strlen(dir_path);
-    const char *sep = (dl > 0 && dir_path[dl - 1] == '/') ? "" : "/";
 
-    snprintf(candidates[ccnt++], MAX_PATH_LEN, "%s%s%s.jpg", dir_path, sep, base_name);
-    snprintf(candidates[ccnt++], MAX_PATH_LEN, "%s%s%s.png", dir_path, sep, base_name);
-    if (has_tid) {
-        snprintf(candidates[ccnt++], MAX_PATH_LEN, "/dev_hdd0/tmp/wmtmp/%s.JPG", tid);
-        snprintf(candidates[ccnt++], MAX_PATH_LEN, "/dev_hdd0/tmp/wmtmp/%s.PNG", tid);
-        snprintf(candidates[ccnt++], MAX_PATH_LEN, "/dev_hdd0/game/BLES80608/USRDIR/covers/%s.JPG", tid);
-        snprintf(candidates[ccnt++], MAX_PATH_LEN, "/dev_hdd0/game/BLES80608/USRDIR/covers/%s.PNG", tid);
-        snprintf(candidates[ccnt++], MAX_PATH_LEN, "/dev_hdd0/game/NASIVA001/USRDIR/covers/%s.JPG", tid);
-        snprintf(candidates[ccnt++], MAX_PATH_LEN, "/dev_hdd0/game/NASIVA001/USRDIR/covers/%s.PNG", tid);
+    if (is_dir) {
+        size_t pl = strlen(item_path);
+        const char *sep = (pl > 0 && item_path[pl - 1] == '/') ? "" : "/";
+        snprintf(candidates[ccnt++], MAX_PATH_LEN, "%s%sICON0.PNG", item_path, sep);
+        snprintf(candidates[ccnt++], MAX_PATH_LEN, "%s%sPS3_GAME/ICON0.PNG", item_path, sep);
+        snprintf(candidates[ccnt++], MAX_PATH_LEN, "%s%scover.jpg", item_path, sep);
+        snprintf(candidates[ccnt++], MAX_PATH_LEN, "%s%scover.png", item_path, sep);
+        if (has_tid) {
+            snprintf(candidates[ccnt++], MAX_PATH_LEN, "/dev_hdd0/tmp/wmtmp/%s.JPG", tid);
+            snprintf(candidates[ccnt++], MAX_PATH_LEN, "/dev_hdd0/tmp/wmtmp/%s.PNG", tid);
+            snprintf(candidates[ccnt++], MAX_PATH_LEN, "/dev_hdd0/game/BLES80608/USRDIR/covers/%s.JPG", tid);
+            snprintf(candidates[ccnt++], MAX_PATH_LEN, "/dev_hdd0/game/BLES80608/USRDIR/covers/%s.PNG", tid);
+            snprintf(candidates[ccnt++], MAX_PATH_LEN, "/dev_hdd0/game/NASIVA001/USRDIR/covers/%s.JPG", tid);
+            snprintf(candidates[ccnt++], MAX_PATH_LEN, "/dev_hdd0/game/NASIVA001/USRDIR/covers/%s.PNG", tid);
+        }
+    } else {
+        char base_path[MAX_PATH_LEN];
+        snprintf(base_path, sizeof(base_path), "%s", item_path);
+        char *dot = strrchr(base_path, '.');
+        char *sl  = strrchr(base_path, '/');
+        if (dot && (!sl || dot > sl)) *dot = '\0';
+        /* Untuk split ISO .iso.0, potong juga .iso */
+        char *dot2 = strrchr(base_path, '.');
+        if (dot2 && (!sl || dot2 > sl) &&
+            (strcasecmp(dot2, ".iso") == 0 || strcasecmp(dot2, ".bin") == 0)) {
+            *dot2 = '\0';
+        }
+        snprintf(candidates[ccnt++], MAX_PATH_LEN, "%s.jpg", base_path);
+        snprintf(candidates[ccnt++], MAX_PATH_LEN, "%s.png", base_path);
+        snprintf(candidates[ccnt++], MAX_PATH_LEN, "%s.JPG", base_path);
+        snprintf(candidates[ccnt++], MAX_PATH_LEN, "%s.PNG", base_path);
+        if (has_tid) {
+            snprintf(candidates[ccnt++], MAX_PATH_LEN, "/dev_hdd0/tmp/wmtmp/%s.JPG", tid);
+            snprintf(candidates[ccnt++], MAX_PATH_LEN, "/dev_hdd0/tmp/wmtmp/%s.PNG", tid);
+            snprintf(candidates[ccnt++], MAX_PATH_LEN, "/dev_hdd0/game/BLES80608/USRDIR/covers/%s.JPG", tid);
+            snprintf(candidates[ccnt++], MAX_PATH_LEN, "/dev_hdd0/game/BLES80608/USRDIR/covers/%s.PNG", tid);
+            snprintf(candidates[ccnt++], MAX_PATH_LEN, "/dev_hdd0/game/NASIVA001/USRDIR/covers/%s.JPG", tid);
+            snprintf(candidates[ccnt++], MAX_PATH_LEN, "/dev_hdd0/game/NASIVA001/USRDIR/covers/%s.PNG", tid);
+            snprintf(candidates[ccnt++], MAX_PATH_LEN, "/dev_hdd0/game/%s/ICON0.PNG", tid);
+        }
     }
 
     for (int i = 0; i < ccnt; i++) {
@@ -577,11 +621,18 @@ const uint32_t *gfx_get_iso_cover(const char *dir_path, const char *filename) {
             continue;
         }
 
-        /* Downscale cepat ke 42x42 ARGB */
+        /* Downscale cepat ke 42x42 ARGB (aspect-fit center crop agar ICON0 320x176 & cover box terlihat proporsional) */
+        int crop_x = 0, crop_y = 0, crop_w = iw, crop_h = ih;
+        if (iw > ih * 13 / 10) {
+            /* ICON0 widescreen (320x176): ambil area tengah sedikit lebih lebar supaya tidak terlalu gepeng */
+            crop_w = (ih * 13) / 10;
+            if (crop_w > iw) crop_w = iw;
+            crop_x = (iw - crop_w) / 2;
+        }
         for (int y = 0; y < COVER_SIZE; y++) {
-            int sy = (y * ih) / COVER_SIZE;
+            int sy = crop_y + (y * crop_h) / COVER_SIZE;
             for (int x = 0; x < COVER_SIZE; x++) {
-                int sx = (x * iw) / COVER_SIZE;
+                int sx = crop_x + (x * crop_w) / COVER_SIZE;
                 unsigned char *p = rgba + (sy * iw + sx) * 4;
                 ce->pixels[y * COVER_SIZE + x] = 0xFF000000U | ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
             }
@@ -592,9 +643,18 @@ const uint32_t *gfx_get_iso_cover(const char *dir_path, const char *filename) {
     }
     return NULL;
 #else
-    (void)dir_path; (void)filename;
+    (void)cache_key; (void)item_path; (void)title_id; (void)is_dir;
     return NULL;
 #endif
+}
+
+const uint32_t *gfx_get_iso_cover(const char *dir_path, const char *filename) {
+    if (!dir_path || !filename) return NULL;
+    char full[MAX_PATH_LEN];
+    size_t dl = strlen(dir_path);
+    const char *sep = (dl > 0 && dir_path[dl - 1] == '/') ? "" : "/";
+    snprintf(full, sizeof(full), "%s%s%s", dir_path, sep, filename);
+    return gfx_load_cover_item(full, full, NULL, 0);
 }
 
 void gfx_flip(void) {

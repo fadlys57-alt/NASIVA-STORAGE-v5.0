@@ -37,6 +37,8 @@ typedef struct {
     uint64_t        total_bytes;
     uint32_t        total_sec;
     double          avg_mbps;
+    int             total_tasks;
+    int             verified_files;
 } CopySummary;
 
 typedef struct {
@@ -128,6 +130,19 @@ int  fs_read_param_sfo(const char *sfo_path, char *title_out, size_t title_len,
 int  fs_scan_installed_games(const char *hdd_root, InstalledGame *games, int max_games);
 int  fs_find_related_game_paths(const char *hdd_root, const InstalledGame *game,
                                 char out_paths[][MAX_PATH_LEN], int max_paths);
+
+#define MAX_JUNK_ITEMS 128
+
+typedef struct {
+    char     label[128];
+    char     tag[24];
+    char     path[MAX_PATH_LEN];
+    uint64_t size;
+    int      item_count;
+    int      selected;
+} JunkItem;
+
+int  fs_scan_junk_items(const char *hdd_root, JunkItem *items, int max_items);
 
 
 int      fs_get_disk_space(const char *path, uint64_t *total_out, uint64_t *free_out);
