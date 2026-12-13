@@ -534,12 +534,16 @@ int hdd_health_run_speed_test(HddHealthInfo *info, BenchStepCallback on_step) {
     info->has_speed  = 1;
     info->write_mbps = w_mbps;
     info->read_mbps  = r_mbps;
+    int has_bad_sec = (info->smart_ok &&
+                       (info->reallocated_sectors > 0 || info->pending_sectors > 0 || info->offline_uncorrectable > 0));
     if (w_mbps >= 18.0 && r_mbps >= 25.0) {
-        snprintf(info->speed_verdict, sizeof(info->speed_verdict), "CEPAT / NORMAL (HDD responsif)");
+        snprintf(info->speed_verdict, sizeof(info->speed_verdict), "CEPAT / NORMAL (HDD responsif, siap copy kencang)");
     } else if (w_mbps >= 10.0 && r_mbps >= 15.0) {
-        snprintf(info->speed_verdict, sizeof(info->speed_verdict), "CUKUP (Normal untuk HDD 5400 RPM)");
+        snprintf(info->speed_verdict, sizeof(info->speed_verdict), "CUKUP (Normal untuk HDD 5400 RPM; copy ~10-16 MB/s)");
+    } else if (has_bad_sec) {
+        snprintf(info->speed_verdict, sizeof(info->speed_verdict), "LAMBAT! HDD lemah & terdeteksi bad sector (disarankan ganti HDD)");
     } else {
-        snprintf(info->speed_verdict, sizeof(info->speed_verdict), "LAMBAT! Indikasi HDD lemah / banyak bad sector");
+        snprintf(info->speed_verdict, sizeof(info->speed_verdict), "LAMBAT! SMART 0 bad sector, tapi mekanik HDD mulai lemah/delay atau terfragmentasi");
     }
     return 0;
 }

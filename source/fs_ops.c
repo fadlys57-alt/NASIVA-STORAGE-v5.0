@@ -15,6 +15,7 @@
 #include <sys/file.h>
 #include <lv2/sysfs.h>
 #include <sys/thread.h>
+#include <sys/event_queue.h>
 static inline s32 ps3_lv2_link(const char *oldp, const char *newp) {
     lv2syscall2(810, (u64)oldp, (u64)newp);
     return_to_user_prog(s32);
@@ -855,7 +856,6 @@ static int df_open_write(DirectFile *df, const char *path) {
 #ifdef __lv2ppu__
     s32 fd = -1;
     if (sysLv2FsOpen(path, SYS_O_WRONLY | SYS_O_CREAT | SYS_O_TRUNC, &fd, 0777, NULL, 0) != 0) return -1;
-    sysLv2FsChmod(path, 0777);
     df->fd = (int)fd;
     return 0;
 #else
@@ -932,36 +932,37 @@ unsigned char *fs_read_small_file(const char *path, size_t max_bytes, size_t *ou
 }
 
 #define RING_SLOTS       4
-#define ASYNC_CHUNK_SIZE (2 * 1024 * 1024) /* 4 x 2 MB = 8 MB Ring Buffer: USB 2.0 & HDD tidak pernah saling tunggu! */
+#define ASYNC_CHUNK_SIZE (2 * 1024 * 1024) /* 4 x 2 MB = 8 MB: minimalkan overhead cluster FAT32 + paralel penuh */
 
 #ifdef __lv2ppu__
+#define WR_CMD_WRITE 1ULL
+#define WR_CMD_EXIT  2ULL
+
 typedef struct {
-    DirectFile      *f_out;
-    uint8_t         *buf[RING_SLOTS];
-    volatile size_t  len[RING_SLOTS];
-    volatile int     ready[RING_SLOTS]; /* 0=kosong, 1=siap tulis */
-    volatile int     eof;
-    volatile int     err;
+    DirectFile        *volatile f_out;
+    uint8_t           *buf[RING_SLOTS];
+    sys_event_queue_t  q_write;
+    sys_event_port_t   p_write;
+    sys_event_queue_t  q_free;
+    sys_event_port_t   p_free;
+    volatile int       err;
 } AsyncWriteCtx;
 
 static void copy_writer_thread(void *arg) {
     AsyncWriteCtx *ctx = (AsyncWriteCtx *)arg;
-    int slot = 0;
+    sys_event_t ev;
     for (;;) {
-        while (!ctx->ready[slot] && !ctx->eof && !ctx->err) sysThreadYield();
-        __sync_synchronize();
-        if (ctx->ready[slot]) {
-            if (df_write_all(ctx->f_out, ctx->buf[slot], ctx->len[slot]) != 0) {
-                ctx->err = -4;
-                __sync_synchronize();
-                ctx->ready[slot] = 0;
-                break;
+        if (sysEventQueueReceive(ctx->q_write, &ev, 0) != 0) break;
+        if (ev.data_1 == WR_CMD_EXIT) break;
+        if (ev.data_1 == WR_CMD_WRITE) {
+            int slot = (int)ev.data_2;
+            size_t len = (size_t)ev.data_3;
+            if (!ctx->err && ctx->f_out && len > 0) {
+                if (df_write_all(ctx->f_out, ctx->buf[slot], len) != 0) {
+                    ctx->err = -4;
+                }
             }
-            __sync_synchronize();
-            ctx->ready[slot] = 0;
-            slot = (slot + 1) & (RING_SLOTS - 1);
-        } else if (ctx->eof || ctx->err) {
-            break;
+            sysEventPortSend(ctx->p_free, (u64)slot, 0, 0);
         }
     }
     sysThreadExit(0);
@@ -1000,8 +1001,44 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
     prog.total_files = task_count;
     prog.total_bytes = total_bytes;
 
-    double batch_start  = get_time_sec();
-    double last_ui_time = 0.0;
+#ifdef __lv2ppu__
+    AsyncWriteCtx wctx;
+    memset(&wctx, 0, sizeof(wctx));
+    sys_ppu_thread_t wtid = 0;
+    int async_ready = 0;
+    if (ring_ok) {
+        for (int r = 0; r < RING_SLOTS; r++) wctx.buf[r] = ring[r];
+        sys_event_queue_attr_t qattr_w = { SYS_EVENT_QUEUE_FIFO, SYS_EVENT_QUEUE_PPU, "NsvWrQ" };
+        sys_event_queue_attr_t qattr_f = { SYS_EVENT_QUEUE_FIFO, SYS_EVENT_QUEUE_PPU, "NsvFrQ" };
+        if (sysEventQueueCreate(&wctx.q_write, &qattr_w, SYS_EVENT_QUEUE_KEY_LOCAL, RING_SLOTS + 4) == 0) {
+            if (sysEventQueueCreate(&wctx.q_free, &qattr_f, SYS_EVENT_QUEUE_KEY_LOCAL, RING_SLOTS + 4) == 0) {
+                if (sysEventPortCreate(&wctx.p_write, SYS_EVENT_PORT_LOCAL, SYS_EVENT_PORT_NO_NAME) == 0 &&
+                    sysEventPortCreate(&wctx.p_free,  SYS_EVENT_PORT_LOCAL, SYS_EVENT_PORT_NO_NAME) == 0 &&
+                    sysEventPortConnectLocal(wctx.p_write, wctx.q_write) == 0 &&
+                    sysEventPortConnectLocal(wctx.p_free,  wctx.q_free)  == 0 &&
+                    sysThreadCreate(&wtid, copy_writer_thread, &wctx, 992, 256 * 1024, THREAD_JOINABLE, "nasiva_wr") == 0) {
+                    for (int r = 0; r < RING_SLOTS; r++) {
+                        sysEventPortSend(wctx.p_free, (u64)r, 0, 0);
+                    }
+                    async_ready = 1;
+                } else {
+                    sysEventPortDestroy(wctx.p_write);
+                    sysEventPortDestroy(wctx.p_free);
+                    sysEventQueueDestroy(wctx.q_free, 0);
+                    sysEventQueueDestroy(wctx.q_write, 0);
+                }
+            } else {
+                sysEventQueueDestroy(wctx.q_write, 0);
+            }
+        }
+    }
+#endif
+
+    double batch_start     = get_time_sec();
+    double last_ui_time    = 0.0;
+    double last_spd_time   = batch_start;
+    uint64_t last_spd_bytes = 0;
+    double ema_bps         = 0.0;
     int result = 0;
     char last_created_dir[MAX_PATH_LEN] = "";
 
@@ -1037,9 +1074,9 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
             }
         }
 
-        /* Update UI maksimal tiap 0.75 detik (atau file pertama) agar I/O USB->HDD maksimal penuh */
+        /* Update UI maksimal tiap 1.1 detik (atau file pertama) agar I/O USB->HDD maksimal penuh */
         double now0 = get_time_sec();
-        if (on_progress && (i == 0 || (now0 - last_ui_time) >= 0.75)) {
+        if (on_progress && (i == 0 || (now0 - last_ui_time) >= 1.10)) {
             on_progress(&prog, userdata);
             last_ui_time = now0;
         }
@@ -1053,10 +1090,13 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
         int num_parts = (abs_parts >= 2) ? abs_parts : 1;
 
 #ifdef __lv2ppu__
-        int use_async = 0;
-        AsyncWriteCtx wctx;
-        sys_ppu_thread_t wtid = 0;
-        int slot = 0;
+        int use_async = (async_ready && (prog.current_file_size == 0 || prog.current_file_size > (256ULL * 1024ULL))) ? 1 : 0;
+        int in_flight = 0;
+        if (use_async) {
+            wctx.err   = 0;
+            wctx.f_out = &f_out;
+            __sync_synchronize();
+        }
 #endif
 
         for (int p = 0; p < num_parts; p++) {
@@ -1076,33 +1116,29 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
                 sysFSStat fst;
                 if (sysLv2FsFStat((s32)f_in.fd, &fst) == 0) prog.current_file_size = (uint64_t)fst.st_size;
             }
-            /* Aktifkan 4-Slot Async Ring Buffer untuk SEMUA file > 2 MB (termasuk file besar di folder FAT32!) */
-            if (!use_async && ring_ok && prog.current_file_size > chunk_sz) {
-                memset(&wctx, 0, sizeof(wctx));
-                wctx.f_out = &f_out;
-                for (int r = 0; r < RING_SLOTS; r++) wctx.buf[r] = ring[r];
-                if (sysThreadCreate(&wtid, copy_writer_thread, &wctx, 900, 32 * 1024, THREAD_JOINABLE, "nasiva_wr") == 0) {
-                    use_async = 1;
-                }
-            }
 #endif
 
             ssize_t nread = 0;
             for (;;) {
 #ifdef __lv2ppu__
                 if (use_async) {
-                    while (wctx.ready[slot] && !wctx.err) sysThreadYield();
-                    __sync_synchronize();
+                    sys_event_t fev;
+                    if (sysEventQueueReceive(wctx.q_free, &fev, 0) != 0) {
+                        result = -4; break;
+                    }
+                    int slot = (int)fev.data_1;
                     if (wctx.err) {
+                        sysEventPortSend(wctx.p_free, (u64)slot, 0, 0);
                         if (err_out) snprintf(err_out, err_len, "Gagal menulis ke HDD (ruang penuh / I/O error)");
                         result = wctx.err; break;
                     }
                     nread = df_read(&f_in, wctx.buf[slot], chunk_sz);
-                    if (nread <= 0) break;
-                    wctx.len[slot] = (size_t)nread;
-                    __sync_synchronize();
-                    wctx.ready[slot] = 1;
-                    slot = (slot + 1) & (RING_SLOTS - 1);
+                    if (nread <= 0) {
+                        sysEventPortSend(wctx.p_free, (u64)slot, 0, 0);
+                        break;
+                    }
+                    in_flight++;
+                    sysEventPortSend(wctx.p_write, WR_CMD_WRITE, (u64)slot, (u64)nread);
                 } else
 #endif
                 {
@@ -1118,13 +1154,21 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
                 prog.total_copied        += (uint64_t)nread;
 
                 double now = get_time_sec();
-                if ((now - last_ui_time) >= 0.75) {
+                if ((now - last_ui_time) >= 1.10) {
                     double elapsed = now - batch_start;
                     if (elapsed < 0.05) elapsed = 0.05;
-                    double bps = (double)prog.total_copied / elapsed;
-                    prog.speed_mbps = bps / (1024.0 * 1024.0);
-                    if (bps > 1.0 && prog.total_bytes > prog.total_copied) {
-                        prog.eta_seconds = (uint32_t)((double)(prog.total_bytes - prog.total_copied) / bps);
+                    double avg_bps = (double)prog.total_copied / elapsed;
+                    double dt = now - last_spd_time;
+                    if (dt >= 0.25) {
+                        double inst_bps = (double)(prog.total_copied - last_spd_bytes) / dt;
+                        ema_bps = (ema_bps > 1.0) ? (0.65 * inst_bps + 0.35 * ema_bps) : inst_bps;
+                        last_spd_time  = now;
+                        last_spd_bytes = prog.total_copied;
+                    }
+                    double disp_bps = (ema_bps > 1.0) ? ema_bps : avg_bps;
+                    prog.speed_mbps = disp_bps / (1024.0 * 1024.0);
+                    if (avg_bps > 1.0 && prog.total_bytes > prog.total_copied) {
+                        prog.eta_seconds = (uint32_t)((double)(prog.total_bytes - prog.total_copied) / avg_bps);
                     } else if (prog.total_bytes == 0 && prog.current_index > 1 && task_count > prog.current_index) {
                         double sec_per_file = elapsed / (double)prog.current_index;
                         prog.eta_seconds = (uint32_t)(sec_per_file * (double)(task_count - prog.current_index));
@@ -1137,9 +1181,10 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
                         double t_p1 = get_time_sec();
                         if ((t_p1 - t_p0) > 0.5) {
                             double pdur = t_p1 - t_p0;
-                            batch_start += pdur;
-                            file_start  += pdur;
-                            now          = t_p1;
+                            batch_start   += pdur;
+                            file_start    += pdur;
+                            last_spd_time += pdur;
+                            now            = t_p1;
                         }
                         if (cancelled) { prog.cancelled = 1; result = 1; break; }
                     }
@@ -1157,10 +1202,14 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
 
 #ifdef __lv2ppu__
         if (use_async) {
-            __sync_synchronize();
-            wctx.eof = 1;
-            u64 retval = 0;
-            sysThreadJoin(wtid, &retval);
+            /* Tunggu semua slot yang sedang ditulis selesai sebelum menutup f_out */
+            while (in_flight > 0) {
+                sys_event_t fev;
+                if (sysEventQueueReceive(wctx.q_free, &fev, 0) != 0) break;
+                sysEventPortSend(wctx.p_free, fev.data_1, 0, 0);
+                in_flight--;
+            }
+            wctx.f_out = NULL;
             if (result == 0 && wctx.err != 0) {
                 if (err_out) snprintf(err_out, err_len, "Gagal menulis ke HDD (ruang penuh / I/O error)");
                 result = wctx.err;
@@ -1200,6 +1249,17 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
         if (on_progress) on_progress(&prog, userdata);
     }
 
+#ifdef __lv2ppu__
+    if (async_ready) {
+        sysEventPortSend(wctx.p_write, WR_CMD_EXIT, 0, 0);
+        u64 retval = 0;
+        sysThreadJoin(wtid, &retval);
+        sysEventPortDestroy(wctx.p_write);
+        sysEventPortDestroy(wctx.p_free);
+        sysEventQueueDestroy(wctx.q_free, 0);
+        sysEventQueueDestroy(wctx.q_write, 0);
+    }
+#endif
     for (int r = 0; r < RING_SLOTS; r++) free(ring[r]);
     return result;
 }
