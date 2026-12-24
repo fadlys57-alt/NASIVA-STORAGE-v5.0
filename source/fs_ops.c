@@ -856,7 +856,11 @@ static int df_open_write(DirectFile *df, const char *path) {
 #ifdef __lv2ppu__
     s32 fd = -1;
     if (sysLv2FsOpen(path, SYS_O_WRONLY | SYS_O_CREAT | SYS_O_TRUNC, &fd, 0777, NULL, 0) != 0) return -1;
-    sysLv2FsChmod(path, 0777);
+    /* Hanya chmod di /dev_hdd0 (UFS2); FAT32 (/dev_usb) tidak punya permission UNIX dan
+     * sysLv2FsChmod() di FAT32 memicu scan direktori O(N) ekstra di setiap file kecil! */
+    if (strncmp(path, "/dev_hdd0", 9) == 0) {
+        sysLv2FsChmod(path, 0777);
+    }
     df->fd = (int)fd;
     return 0;
 #else
@@ -1075,10 +1079,43 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
             }
         }
 
-        /* Update UI maksimal tiap 1.1 detik (atau file pertama) agar I/O USB->HDD maksimal penuh */
+        /* Update UI maksimal tiap 1.1 detik (atau file pertama) + hitung ulang speed/ETA & cek Cancel
+         * agar copy ribuan file kecil tetap responsif dan kecepatan aktual selalu ter-update */
         double now0 = get_time_sec();
-        if (on_progress && (i == 0 || (now0 - last_ui_time) >= 1.10)) {
-            on_progress(&prog, userdata);
+        if (i == 0 || (now0 - last_ui_time) >= 1.10) {
+            if (i > 0) {
+                double elapsed = now0 - batch_start;
+                if (elapsed < 0.05) elapsed = 0.05;
+                double avg_bps = (double)prog.total_copied / elapsed;
+                double dt = now0 - last_spd_time;
+                if (dt >= 0.25) {
+                    double inst_bps = (double)(prog.total_copied - last_spd_bytes) / dt;
+                    ema_bps = (ema_bps > 1.0) ? (0.65 * inst_bps + 0.35 * ema_bps) : inst_bps;
+                    last_spd_time  = now0;
+                    last_spd_bytes = prog.total_copied;
+                }
+                double disp_bps = (ema_bps > 1.0) ? ema_bps : avg_bps;
+                prog.speed_mbps = disp_bps / (1024.0 * 1024.0);
+                if (avg_bps > 1.0 && prog.total_bytes > prog.total_copied) {
+                    prog.eta_seconds = (uint32_t)((double)(prog.total_bytes - prog.total_copied) / avg_bps);
+                } else {
+                    prog.eta_seconds = 0;
+                }
+                if (check_cancel) {
+                    double t_p0 = get_time_sec();
+                    int cancelled = check_cancel(userdata);
+                    double t_p1 = get_time_sec();
+                    if ((t_p1 - t_p0) > 0.5) {
+                        double pdur = t_p1 - t_p0;
+                        batch_start   += pdur;
+                        file_start    += pdur;
+                        last_spd_time += pdur;
+                        now0           = t_p1;
+                    }
+                    if (cancelled) { prog.cancelled = 1; result = 1; break; }
+                }
+            }
+            if (on_progress) on_progress(&prog, userdata);
             last_ui_time = now0;
         }
 
