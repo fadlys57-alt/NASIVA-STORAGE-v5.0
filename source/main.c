@@ -726,7 +726,7 @@ static void draw_main_ui(void) {
     int right_edge = SCREEN_W - PAD_X;
     gfx_text_right(right_edge, PAD_Y + 25, clk, 26.0f, COL_WHITE, 1);
     gfx_rounded_rect(right_edge - 178, PAD_Y + 2, 82, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
-    gfx_text_center(right_edge - 137, PAD_Y + 21, "v7.2.6", 13.5f, COL_WHITE, 1);
+    gfx_text_center(right_edge - 137, PAD_Y + 21, "v7.2.8", 13.5f, COL_WHITE, 1);
 
     /* Baris 1 Header (realtime): CPU, RSX, FAN %, Play Time, Total Nyala & Mati Paksa */
     uint32_t up_sec = (g_start_ms > 0) ? (uint32_t)((now_ms() - g_start_ms) / 1000ULL) : 0;
@@ -1115,7 +1115,7 @@ static void draw_main_ui(void) {
         gfx_blend_rect(0, 0, SCREEN_W, SCREEN_H, COL_BLACK, 170);
         int ox = 310, oy = 190, ow = 660, oh = 310;
         gfx_rounded_rect(ox, oy, ow, oh, 20, 0xFF0E0E12, COL_WHITE, 2);
-        gfx_text_center(ox + ow / 2, oy + 54, g_pkg_count > 1 ? "Install Multi-Part Packages?" : "Install this package?", 26.0f, COL_WHITE, 1);
+        gfx_text_center(ox + ow / 2, oy + 54, g_pkg_count > 1 ? "Instal Banyak Paket PKG?" : "Instal Paket PKG Ini?", 26.0f, COL_WHITE, 1);
 
         char fn[64];
         snprintf(fn, sizeof(fn), "%.48s", g_pkg_names[0]);
@@ -2619,7 +2619,7 @@ static void execute_pkg_queue(void) {
         g_focus = 0;
     } else if (rc == 0) {
         g_pkg_res_scroll = 0;
-        g_modal_btn = 0;
+        g_modal_btn = (g_pkg_summary.micro_queued > 0) ? 1 : 0;
         g_focus = 14;
     } else {
         snprintf(g_err_modal_msg, sizeof(g_err_modal_msg), "Gagal memulai instalasi PKG (kode %d).", rc);

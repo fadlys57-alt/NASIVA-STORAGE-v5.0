@@ -17,6 +17,12 @@
 #include <lv2/sysfs.h>
 #include <sys/thread.h>
 #include <sys/event_queue.h>
+#ifdef __ALTIVEC__
+#include <altivec.h>
+#undef vector
+#undef pixel
+#undef bool
+#endif
 #endif
 
 #ifdef USE_NTFS
@@ -124,6 +130,13 @@ static void fast_aes_init_retail(void) {
     g_aes_ready = 1;
 }
 
+#define AES_ROUND(a0,a1,a2,a3, b0,b1,b2,b3, rrk) do { \
+    b0 = g_Te0[(a0 >> 24) & 0xFF] ^ g_Te1[(a1 >> 16) & 0xFF] ^ g_Te2[(a2 >> 8) & 0xFF] ^ g_Te3[a3 & 0xFF] ^ (rrk)[0]; \
+    b1 = g_Te0[(a1 >> 24) & 0xFF] ^ g_Te1[(a2 >> 16) & 0xFF] ^ g_Te2[(a3 >> 8) & 0xFF] ^ g_Te3[a0 & 0xFF] ^ (rrk)[1]; \
+    b2 = g_Te0[(a2 >> 24) & 0xFF] ^ g_Te1[(a3 >> 16) & 0xFF] ^ g_Te2[(a0 >> 8) & 0xFF] ^ g_Te3[a1 & 0xFF] ^ (rrk)[2]; \
+    b3 = g_Te0[(a3 >> 24) & 0xFF] ^ g_Te1[(a0 >> 16) & 0xFF] ^ g_Te2[(a1 >> 8) & 0xFF] ^ g_Te3[a2 & 0xFF] ^ (rrk)[3]; \
+} while (0)
+
 static inline void fast_aes128_encrypt_block(const uint8_t in[16], uint8_t out[16]) {
     const uint32_t *rk = g_retail_rk;
     uint32_t s0 = rd_be32(in + 0)  ^ rk[0];
@@ -132,32 +145,36 @@ static inline void fast_aes128_encrypt_block(const uint8_t in[16], uint8_t out[1
     uint32_t s3 = rd_be32(in + 12) ^ rk[3];
     uint32_t t0, t1, t2, t3;
 
-    for (int r = 1; r < 10; r++) {
-        const uint32_t *rrk = rk + r * 4;
-        t0 = g_Te0[(s0 >> 24) & 0xFF] ^ g_Te1[(s1 >> 16) & 0xFF] ^ g_Te2[(s2 >> 8) & 0xFF] ^ g_Te3[s3 & 0xFF] ^ rrk[0];
-        t1 = g_Te0[(s1 >> 24) & 0xFF] ^ g_Te1[(s2 >> 16) & 0xFF] ^ g_Te2[(s3 >> 8) & 0xFF] ^ g_Te3[s0 & 0xFF] ^ rrk[1];
-        t2 = g_Te0[(s2 >> 24) & 0xFF] ^ g_Te1[(s3 >> 16) & 0xFF] ^ g_Te2[(s0 >> 8) & 0xFF] ^ g_Te3[s1 & 0xFF] ^ rrk[2];
-        t3 = g_Te0[(s3 >> 24) & 0xFF] ^ g_Te1[(s0 >> 16) & 0xFF] ^ g_Te2[(s1 >> 8) & 0xFF] ^ g_Te3[s2 & 0xFF] ^ rrk[3];
-        s0 = t0; s1 = t1; s2 = t2; s3 = t3;
-    }
+    AES_ROUND(s0,s1,s2,s3, t0,t1,t2,t3, rk + 4);
+    AES_ROUND(t0,t1,t2,t3, s0,s1,s2,s3, rk + 8);
+    AES_ROUND(s0,s1,s2,s3, t0,t1,t2,t3, rk + 12);
+    AES_ROUND(t0,t1,t2,t3, s0,s1,s2,s3, rk + 16);
+    AES_ROUND(s0,s1,s2,s3, t0,t1,t2,t3, rk + 20);
+    AES_ROUND(t0,t1,t2,t3, s0,s1,s2,s3, rk + 24);
+    AES_ROUND(s0,s1,s2,s3, t0,t1,t2,t3, rk + 28);
+    AES_ROUND(t0,t1,t2,t3, s0,s1,s2,s3, rk + 32);
+    AES_ROUND(s0,s1,s2,s3, t0,t1,t2,t3, rk + 36);
+
     const uint32_t *lrk = rk + 40;
-    t0 = (((uint32_t)AES_SBOX[(s0 >> 24) & 0xFF] << 24) | ((uint32_t)AES_SBOX[(s1 >> 16) & 0xFF] << 16) |
-          ((uint32_t)AES_SBOX[(s2 >> 8)  & 0xFF] << 8)  |  (uint32_t)AES_SBOX[ s3        & 0xFF]) ^ lrk[0];
-    t1 = (((uint32_t)AES_SBOX[(s1 >> 24) & 0xFF] << 24) | ((uint32_t)AES_SBOX[(s2 >> 16) & 0xFF] << 16) |
-          ((uint32_t)AES_SBOX[(s3 >> 8)  & 0xFF] << 8)  |  (uint32_t)AES_SBOX[ s0        & 0xFF]) ^ lrk[1];
-    t2 = (((uint32_t)AES_SBOX[(s2 >> 24) & 0xFF] << 24) | ((uint32_t)AES_SBOX[(s3 >> 16) & 0xFF] << 16) |
-          ((uint32_t)AES_SBOX[(s0 >> 8)  & 0xFF] << 8)  |  (uint32_t)AES_SBOX[ s1        & 0xFF]) ^ lrk[2];
-    t3 = (((uint32_t)AES_SBOX[(s3 >> 24) & 0xFF] << 24) | ((uint32_t)AES_SBOX[(s0 >> 16) & 0xFF] << 16) |
-          ((uint32_t)AES_SBOX[(s1 >> 8)  & 0xFF] << 8)  |  (uint32_t)AES_SBOX[ s2        & 0xFF]) ^ lrk[3];
-    wr_be32(out + 0,  t0);
-    wr_be32(out + 4,  t1);
-    wr_be32(out + 8,  t2);
-    wr_be32(out + 12, t3);
+    s0 = (((uint32_t)AES_SBOX[(t0 >> 24) & 0xFF] << 24) | ((uint32_t)AES_SBOX[(t1 >> 16) & 0xFF] << 16) |
+          ((uint32_t)AES_SBOX[(t2 >> 8)  & 0xFF] << 8)  |  (uint32_t)AES_SBOX[ t3        & 0xFF]) ^ lrk[0];
+    s1 = (((uint32_t)AES_SBOX[(t1 >> 24) & 0xFF] << 24) | ((uint32_t)AES_SBOX[(t2 >> 16) & 0xFF] << 16) |
+          ((uint32_t)AES_SBOX[(t3 >> 8)  & 0xFF] << 8)  |  (uint32_t)AES_SBOX[ t0        & 0xFF]) ^ lrk[1];
+    s2 = (((uint32_t)AES_SBOX[(t2 >> 24) & 0xFF] << 24) | ((uint32_t)AES_SBOX[(t3 >> 16) & 0xFF] << 16) |
+          ((uint32_t)AES_SBOX[(t0 >> 8)  & 0xFF] << 8)  |  (uint32_t)AES_SBOX[ t1        & 0xFF]) ^ lrk[2];
+    s3 = (((uint32_t)AES_SBOX[(t3 >> 24) & 0xFF] << 24) | ((uint32_t)AES_SBOX[(t0 >> 16) & 0xFF] << 16) |
+          ((uint32_t)AES_SBOX[(t1 >> 8)  & 0xFF] << 8)  |  (uint32_t)AES_SBOX[ t2        & 0xFF]) ^ lrk[3];
+    wr_be32(out + 0,  s0);
+    wr_be32(out + 4,  s1);
+    wr_be32(out + 8,  s2);
+    wr_be32(out + 12, s3);
 }
+#undef AES_ROUND
 
 /* =========================================================================
- * Ultra-Fast Precomputed SHA-1 CTR untuk Debug PKG (3x-4x lebih cepat dari mbedtls)
- * Precompute ronde 0..13 (W[0..13] konstan) + seluruh W_pad[0..79] blok padding!
+ * Ultra-Fast Precomputed SHA-1 CTR untuk Debug PKG:
+ * - Cell PPU AltiVec (VMX-128) 4-way SIMD (4 blok = 64 byte paralel!)
+ * - Scalar circular-W unrolled-by-5 fallback untuk sisa blok / host
  * ========================================================================= */
 static inline uint32_t sha1_rol32(uint32_t x, unsigned n) {
     return (x << n) | (x >> (32U - n));
@@ -178,9 +195,6 @@ static void fast_sha1_pad_init(void) {
     g_sha1_pad_ready = 1;
 }
 
-/* =========================================================================
- * PS3 PKG Cipher Context (Retail AES-128-CTR & Ultra-Fast Debug SHA-1 CTR)
- * ========================================================================= */
 typedef struct {
     int      is_retail;
     uint8_t  iv[16];          /* Retail: klicensee/RIV; Debug: digest */
@@ -205,7 +219,6 @@ static void pkg_cipher_init(PkgCipher *c, int is_retail, const uint8_t digest[16
         c->dbg_w[2] = d0; c->dbg_w[3] = d1;
         c->dbg_w[4] = d2; c->dbg_w[5] = d3;
         c->dbg_w[6] = d2; c->dbg_w[7] = d3;
-        /* dbg_w[8..13] stay 0 */
 
         /* Precompute ronde 0..13 SEKALI saja per PKG! */
         uint32_t a = 0x67452301U;
@@ -221,34 +234,51 @@ static void pkg_cipher_init(PkgCipher *c, int is_retail, const uint8_t digest[16
     }
 }
 
+#define SHA1_W_EXP(w, i) ((w)[(i)&15] = sha1_rol32((w)[((i)-3)&15] ^ (w)[((i)-8)&15] ^ (w)[((i)-14)&15] ^ (w)[(i)&15], 1))
+#define SHA1_R0(a,b,c,d,e,wi) do { e += sha1_rol32(a,5) + ((b & c) | ((~b) & d)) + 0x5A827999U + (wi); b = sha1_rol32(b,30); } while (0)
+#define SHA1_R1(a,b,c,d,e,wi) do { e += sha1_rol32(a,5) + (b ^ c ^ d) + 0x6ED9EBA1U + (wi); b = sha1_rol32(b,30); } while (0)
+#define SHA1_R2(a,b,c,d,e,wi) do { e += sha1_rol32(a,5) + ((b & c) | (b & d) | (c & d)) + 0x8F1BBCDCU + (wi); b = sha1_rol32(b,30); } while (0)
+#define SHA1_R3(a,b,c,d,e,wi) do { e += sha1_rol32(a,5) + (b ^ c ^ d) + 0xCA62C1D6U + (wi); b = sha1_rol32(b,30); } while (0)
+
 static inline void fast_sha1_dbg_block(const PkgCipher *c, uint64_t blk, uint32_t out4[4]) {
-    uint32_t w[80];
+    uint32_t w[16];
     w[0]  = c->dbg_w[0];  w[1]  = c->dbg_w[1];  w[2]  = c->dbg_w[2];  w[3]  = c->dbg_w[3];
     w[4]  = c->dbg_w[4];  w[5]  = c->dbg_w[5];  w[6]  = c->dbg_w[6];  w[7]  = c->dbg_w[7];
     w[8]  = 0; w[9] = 0; w[10] = 0; w[11] = 0; w[12] = 0; w[13] = 0;
     w[14] = (uint32_t)(blk >> 32);
     w[15] = (uint32_t)(blk & 0xFFFFFFFFU);
 
-    for (int i = 16; i < 80; i++) {
-        w[i] = sha1_rol32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
-    }
-
     uint32_t a = c->pre_a, b = c->pre_b, cc = c->pre_c, d = c->pre_d, e = c->pre_e;
-    for (int i = 14; i < 20; i++) {
-        uint32_t t = sha1_rol32(a, 5) + ((b & cc) | ((~b) & d)) + e + 0x5A827999U + w[i];
-        e = d; d = cc; cc = sha1_rol32(b, 30); b = a; a = t;
+    /* Ronde 14..19 */
+    SHA1_R0(a, b, cc, d, e, w[14]);
+    SHA1_R0(e, a, b, cc, d, w[15]);
+    SHA1_R0(d, e, a, b, cc, SHA1_W_EXP(w, 16));
+    SHA1_R0(cc, d, e, a, b, SHA1_W_EXP(w, 17));
+    SHA1_R0(b, cc, d, e, a, SHA1_W_EXP(w, 18));
+    SHA1_R0(a, b, cc, d, e, SHA1_W_EXP(w, 19));
+    /* Setelah 6 ronde (14..19), rotasi register adalah (e,a,b,cc,d) */
+    uint32_t ta = e; e = d; d = cc; cc = b; b = a; a = ta;
+
+    for (int i = 20; i < 40; i += 5) {
+        SHA1_R1(a, b, cc, d, e, SHA1_W_EXP(w, i + 0));
+        SHA1_R1(e, a, b, cc, d, SHA1_W_EXP(w, i + 1));
+        SHA1_R1(d, e, a, b, cc, SHA1_W_EXP(w, i + 2));
+        SHA1_R1(cc, d, e, a, b, SHA1_W_EXP(w, i + 3));
+        SHA1_R1(b, cc, d, e, a, SHA1_W_EXP(w, i + 4));
     }
-    for (int i = 20; i < 40; i++) {
-        uint32_t t = sha1_rol32(a, 5) + (b ^ cc ^ d) + e + 0x6ED9EBA1U + w[i];
-        e = d; d = cc; cc = sha1_rol32(b, 30); b = a; a = t;
+    for (int i = 40; i < 60; i += 5) {
+        SHA1_R2(a, b, cc, d, e, SHA1_W_EXP(w, i + 0));
+        SHA1_R2(e, a, b, cc, d, SHA1_W_EXP(w, i + 1));
+        SHA1_R2(d, e, a, b, cc, SHA1_W_EXP(w, i + 2));
+        SHA1_R2(cc, d, e, a, b, SHA1_W_EXP(w, i + 3));
+        SHA1_R2(b, cc, d, e, a, SHA1_W_EXP(w, i + 4));
     }
-    for (int i = 40; i < 60; i++) {
-        uint32_t t = sha1_rol32(a, 5) + ((b & cc) | (b & d) | (cc & d)) + e + 0x8F1BBCDCU + w[i];
-        e = d; d = cc; cc = sha1_rol32(b, 30); b = a; a = t;
-    }
-    for (int i = 60; i < 80; i++) {
-        uint32_t t = sha1_rol32(a, 5) + (b ^ cc ^ d) + e + 0xCA62C1D6U + w[i];
-        e = d; d = cc; cc = sha1_rol32(b, 30); b = a; a = t;
+    for (int i = 60; i < 80; i += 5) {
+        SHA1_R3(a, b, cc, d, e, SHA1_W_EXP(w, i + 0));
+        SHA1_R3(e, a, b, cc, d, SHA1_W_EXP(w, i + 1));
+        SHA1_R3(d, e, a, b, cc, SHA1_W_EXP(w, i + 2));
+        SHA1_R3(cc, d, e, a, b, SHA1_W_EXP(w, i + 3));
+        SHA1_R3(b, cc, d, e, a, SHA1_W_EXP(w, i + 4));
     }
 
     uint32_t h0 = 0x67452301U + a;
@@ -260,21 +290,33 @@ static inline void fast_sha1_dbg_block(const PkgCipher *c, uint64_t blk, uint32_
     /* Blok 2: padding konstan 64-byte menggunakan g_sha1_pad_w[0..79] tanpa ekspansi! */
     const uint32_t *pw = g_sha1_pad_w;
     a = h0; b = h1; cc = h2; d = h3; e = h4;
-    for (int i = 0; i < 20; i++) {
-        uint32_t t = sha1_rol32(a, 5) + ((b & cc) | ((~b) & d)) + e + 0x5A827999U + pw[i];
-        e = d; d = cc; cc = sha1_rol32(b, 30); b = a; a = t;
+    for (int i = 0; i < 20; i += 5) {
+        SHA1_R0(a, b, cc, d, e, pw[i + 0]);
+        SHA1_R0(e, a, b, cc, d, pw[i + 1]);
+        SHA1_R0(d, e, a, b, cc, pw[i + 2]);
+        SHA1_R0(cc, d, e, a, b, pw[i + 3]);
+        SHA1_R0(b, cc, d, e, a, pw[i + 4]);
     }
-    for (int i = 20; i < 40; i++) {
-        uint32_t t = sha1_rol32(a, 5) + (b ^ cc ^ d) + e + 0x6ED9EBA1U + pw[i];
-        e = d; d = cc; cc = sha1_rol32(b, 30); b = a; a = t;
+    for (int i = 20; i < 40; i += 5) {
+        SHA1_R1(a, b, cc, d, e, pw[i + 0]);
+        SHA1_R1(e, a, b, cc, d, pw[i + 1]);
+        SHA1_R1(d, e, a, b, cc, pw[i + 2]);
+        SHA1_R1(cc, d, e, a, b, pw[i + 3]);
+        SHA1_R1(b, cc, d, e, a, pw[i + 4]);
     }
-    for (int i = 40; i < 60; i++) {
-        uint32_t t = sha1_rol32(a, 5) + ((b & cc) | (b & d) | (cc & d)) + e + 0x8F1BBCDCU + pw[i];
-        e = d; d = cc; cc = sha1_rol32(b, 30); b = a; a = t;
+    for (int i = 40; i < 60; i += 5) {
+        SHA1_R2(a, b, cc, d, e, pw[i + 0]);
+        SHA1_R2(e, a, b, cc, d, pw[i + 1]);
+        SHA1_R2(d, e, a, b, cc, pw[i + 2]);
+        SHA1_R2(cc, d, e, a, b, pw[i + 3]);
+        SHA1_R2(b, cc, d, e, a, pw[i + 4]);
     }
-    for (int i = 60; i < 80; i++) {
-        uint32_t t = sha1_rol32(a, 5) + (b ^ cc ^ d) + e + 0xCA62C1D6U + pw[i];
-        e = d; d = cc; cc = sha1_rol32(b, 30); b = a; a = t;
+    for (int i = 60; i < 80; i += 5) {
+        SHA1_R3(a, b, cc, d, e, pw[i + 0]);
+        SHA1_R3(e, a, b, cc, d, pw[i + 1]);
+        SHA1_R3(d, e, a, b, cc, pw[i + 2]);
+        SHA1_R3(cc, d, e, a, b, pw[i + 3]);
+        SHA1_R3(b, cc, d, e, a, pw[i + 4]);
     }
 
     out4[0] = h0 + a;
@@ -282,6 +324,152 @@ static inline void fast_sha1_dbg_block(const PkgCipher *c, uint64_t blk, uint32_
     out4[2] = h2 + cc;
     out4[3] = h3 + d;
 }
+#undef SHA1_W_EXP
+#undef SHA1_R0
+#undef SHA1_R1
+#undef SHA1_R2
+#undef SHA1_R3
+
+#if defined(__lv2ppu__) && defined(__ALTIVEC__)
+/* 4-Way AltiVec (VMX-128) SIMD SHA-1 CTR: dekripsi 4 blok (64 byte) sekaligus di 128-bit vector register! */
+static inline __vector unsigned int v_splat32(uint32_t x) {
+    __vector unsigned int v = { x, x, x, x };
+    return v;
+}
+
+#define VMX_W_EXP(w, i) ((w)[(i)&15] = vec_rl(vec_xor(vec_xor((w)[((i)-3)&15], (w)[((i)-8)&15]), vec_xor((w)[((i)-14)&15], (w)[(i)&15])), v1))
+#define VMX_R0(a,b,c,d,e,wi) do { e = vec_add(vec_add(e, vec_rl(a, v5)), vec_add(vec_sel(d, c, b), vec_add(vk0, (wi)))); b = vec_rl(b, v30); } while (0)
+#define VMX_R1(a,b,c,d,e,wi) do { e = vec_add(vec_add(e, vec_rl(a, v5)), vec_add(vec_xor(vec_xor(b, c), d), vec_add(vk1, (wi)))); b = vec_rl(b, v30); } while (0)
+#define VMX_R2(a,b,c,d,e,wi) do { e = vec_add(vec_add(e, vec_rl(a, v5)), vec_add(vec_sel(vec_and(b, c), vec_or(b, c), d), vec_add(vk2, (wi)))); b = vec_rl(b, v30); } while (0)
+#define VMX_R3(a,b,c,d,e,wi) do { e = vec_add(vec_add(e, vec_rl(a, v5)), vec_add(vec_xor(vec_xor(b, c), d), vec_add(vk3, (wi)))); b = vec_rl(b, v30); } while (0)
+
+static inline void fast_sha1_dbg_xor4_vmx(const PkgCipher *c, uint64_t blk, uint8_t *dst64) {
+    const __vector unsigned int v1  = v_splat32(1U);
+    const __vector unsigned int v5  = v_splat32(5U);
+    const __vector unsigned int v30 = v_splat32(30U);
+    const __vector unsigned int vk0 = v_splat32(0x5A827999U);
+    const __vector unsigned int vk1 = v_splat32(0x6ED9EBA1U);
+    const __vector unsigned int vk2 = v_splat32(0x8F1BBCDCU);
+    const __vector unsigned int vk3 = v_splat32(0xCA62C1D6U);
+
+    uint64_t b0 = blk, b1 = blk + 1ULL, b2 = blk + 2ULL, b3 = blk + 3ULL;
+    __vector unsigned int w[16];
+    w[0]  = v_splat32(c->dbg_w[0]);  w[1]  = v_splat32(c->dbg_w[1]);
+    w[2]  = v_splat32(c->dbg_w[2]);  w[3]  = v_splat32(c->dbg_w[3]);
+    w[4]  = v_splat32(c->dbg_w[4]);  w[5]  = v_splat32(c->dbg_w[5]);
+    w[6]  = v_splat32(c->dbg_w[6]);  w[7]  = v_splat32(c->dbg_w[7]);
+    w[8]  = v_splat32(0U); w[9]  = v_splat32(0U); w[10] = v_splat32(0U);
+    w[11] = v_splat32(0U); w[12] = v_splat32(0U); w[13] = v_splat32(0U);
+    w[14] = (__vector unsigned int){ (uint32_t)(b0 >> 32), (uint32_t)(b1 >> 32), (uint32_t)(b2 >> 32), (uint32_t)(b3 >> 32) };
+    w[15] = (__vector unsigned int){ (uint32_t)b0, (uint32_t)b1, (uint32_t)b2, (uint32_t)b3 };
+
+    __vector unsigned int a  = v_splat32(c->pre_a);
+    __vector unsigned int b  = v_splat32(c->pre_b);
+    __vector unsigned int cc = v_splat32(c->pre_c);
+    __vector unsigned int d  = v_splat32(c->pre_d);
+    __vector unsigned int e  = v_splat32(c->pre_e);
+
+    VMX_R0(a, b, cc, d, e, w[14]);
+    VMX_R0(e, a, b, cc, d, w[15]);
+    VMX_R0(d, e, a, b, cc, VMX_W_EXP(w, 16));
+    VMX_R0(cc, d, e, a, b, VMX_W_EXP(w, 17));
+    VMX_R0(b, cc, d, e, a, VMX_W_EXP(w, 18));
+    VMX_R0(a, b, cc, d, e, VMX_W_EXP(w, 19));
+    { __vector unsigned int ta = e; e = d; d = cc; cc = b; b = a; a = ta; }
+
+    for (int i = 20; i < 40; i += 5) {
+        VMX_R1(a, b, cc, d, e, VMX_W_EXP(w, i + 0));
+        VMX_R1(e, a, b, cc, d, VMX_W_EXP(w, i + 1));
+        VMX_R1(d, e, a, b, cc, VMX_W_EXP(w, i + 2));
+        VMX_R1(cc, d, e, a, b, VMX_W_EXP(w, i + 3));
+        VMX_R1(b, cc, d, e, a, VMX_W_EXP(w, i + 4));
+    }
+    for (int i = 40; i < 60; i += 5) {
+        VMX_R2(a, b, cc, d, e, VMX_W_EXP(w, i + 0));
+        VMX_R2(e, a, b, cc, d, VMX_W_EXP(w, i + 1));
+        VMX_R2(d, e, a, b, cc, VMX_W_EXP(w, i + 2));
+        VMX_R2(cc, d, e, a, b, VMX_W_EXP(w, i + 3));
+        VMX_R2(b, cc, d, e, a, VMX_W_EXP(w, i + 4));
+    }
+    for (int i = 60; i < 80; i += 5) {
+        VMX_R3(a, b, cc, d, e, VMX_W_EXP(w, i + 0));
+        VMX_R3(e, a, b, cc, d, VMX_W_EXP(w, i + 1));
+        VMX_R3(d, e, a, b, cc, VMX_W_EXP(w, i + 2));
+        VMX_R3(cc, d, e, a, b, VMX_W_EXP(w, i + 3));
+        VMX_R3(b, cc, d, e, a, VMX_W_EXP(w, i + 4));
+    }
+
+    __vector unsigned int h0 = vec_add(v_splat32(0x67452301U), a);
+    __vector unsigned int h1 = vec_add(v_splat32(0xEFCDAB89U), b);
+    __vector unsigned int h2 = vec_add(v_splat32(0x98BADCFEU), cc);
+    __vector unsigned int h3 = vec_add(v_splat32(0x10325476U), d);
+    __vector unsigned int h4 = vec_add(v_splat32(0xC3D2E1F0U), e);
+
+    const uint32_t *pw = g_sha1_pad_w;
+    a = h0; b = h1; cc = h2; d = h3; e = h4;
+    for (int i = 0; i < 20; i += 5) {
+        VMX_R0(a, b, cc, d, e, v_splat32(pw[i + 0]));
+        VMX_R0(e, a, b, cc, d, v_splat32(pw[i + 1]));
+        VMX_R0(d, e, a, b, cc, v_splat32(pw[i + 2]));
+        VMX_R0(cc, d, e, a, b, v_splat32(pw[i + 3]));
+        VMX_R0(b, cc, d, e, a, v_splat32(pw[i + 4]));
+    }
+    for (int i = 20; i < 40; i += 5) {
+        VMX_R1(a, b, cc, d, e, v_splat32(pw[i + 0]));
+        VMX_R1(e, a, b, cc, d, v_splat32(pw[i + 1]));
+        VMX_R1(d, e, a, b, cc, v_splat32(pw[i + 2]));
+        VMX_R1(cc, d, e, a, b, v_splat32(pw[i + 3]));
+        VMX_R1(b, cc, d, e, a, v_splat32(pw[i + 4]));
+    }
+    for (int i = 40; i < 60; i += 5) {
+        VMX_R2(a, b, cc, d, e, v_splat32(pw[i + 0]));
+        VMX_R2(e, a, b, cc, d, v_splat32(pw[i + 1]));
+        VMX_R2(d, e, a, b, cc, v_splat32(pw[i + 2]));
+        VMX_R2(cc, d, e, a, b, v_splat32(pw[i + 3]));
+        VMX_R2(b, cc, d, e, a, v_splat32(pw[i + 4]));
+    }
+    for (int i = 60; i < 80; i += 5) {
+        VMX_R3(a, b, cc, d, e, v_splat32(pw[i + 0]));
+        VMX_R3(e, a, b, cc, d, v_splat32(pw[i + 1]));
+        VMX_R3(d, e, a, b, cc, v_splat32(pw[i + 2]));
+        VMX_R3(cc, d, e, a, b, v_splat32(pw[i + 3]));
+        VMX_R3(b, cc, d, e, a, v_splat32(pw[i + 4]));
+    }
+
+    __vector unsigned int r0 = vec_add(h0, a);
+    __vector unsigned int r1 = vec_add(h1, b);
+    __vector unsigned int r2 = vec_add(h2, cc);
+    __vector unsigned int r3 = vec_add(h3, d);
+
+    /* 4x4 transpose ke 4 keystream 16-byte big-endian native PPU */
+    __vector unsigned int t0 = vec_mergeh(r0, r2);
+    __vector unsigned int t1 = vec_mergeh(r1, r3);
+    __vector unsigned int t2 = vec_mergel(r0, r2);
+    __vector unsigned int t3 = vec_mergel(r1, r3);
+    __vector unsigned int k0 = vec_mergeh(t0, t1);
+    __vector unsigned int k1 = vec_mergel(t0, t1);
+    __vector unsigned int k2 = vec_mergeh(t2, t3);
+    __vector unsigned int k3 = vec_mergel(t2, t3);
+
+    if (((uintptr_t)dst64 & 15U) == 0U) {
+        __vector unsigned int *vbuf = (__vector unsigned int *)dst64;
+        vbuf[0] = vec_xor(vbuf[0], k0);
+        vbuf[1] = vec_xor(vbuf[1], k1);
+        vbuf[2] = vec_xor(vbuf[2], k2);
+        vbuf[3] = vec_xor(vbuf[3], k3);
+    } else {
+        __vector unsigned int ks[4] __attribute__((aligned(16)));
+        ks[0] = k0; ks[1] = k1; ks[2] = k2; ks[3] = k3;
+        const uint8_t *kp = (const uint8_t *)ks;
+        for (size_t i = 0; i < 64U; i++) dst64[i] ^= kp[i];
+    }
+}
+#undef VMX_W_EXP
+#undef VMX_R0
+#undef VMX_R1
+#undef VMX_R2
+#undef VMX_R3
+#endif
 
 static inline void ctr128_add_u64(const uint8_t base[16], uint64_t add, uint8_t out[16]) {
     uint64_t hi = rd_be64(base);
@@ -302,6 +490,19 @@ static void pkg_cipher_xor(const PkgCipher *c, uint64_t rel_off, uint8_t *buf, s
     if (c->is_retail) {
         uint8_t ctr[16], ks[16];
         ctr128_add_u64(c->iv, blk, ctr);
+        if (rem_in_blk == 0 && (((uintptr_t)buf & 7U) == 0U)) {
+            while (pos + 16U <= len) {
+                fast_aes128_encrypt_block(ctr, ks);
+                uint64_t *b64 = (uint64_t *)(buf + pos);
+                const uint64_t *k64 = (const uint64_t *)ks;
+                b64[0] ^= k64[0];
+                b64[1] ^= k64[1];
+                pos += 16U;
+                for (int b = 15; b >= 0; b--) {
+                    if (++ctr[b] != 0) break;
+                }
+            }
+        }
         while (pos < len) {
             fast_aes128_encrypt_block(ctr, ks);
             size_t avail = 16 - rem_in_blk;
@@ -316,8 +517,14 @@ static void pkg_cipher_xor(const PkgCipher *c, uint64_t rel_off, uint8_t *buf, s
     } else {
         uint32_t out4[4];
         uint8_t  ks[16];
-        /* Fast path untuk blok 16-byte penuh */
         if (rem_in_blk == 0) {
+#if defined(__lv2ppu__) && defined(__ALTIVEC__)
+            while (pos + 64U <= len) {
+                fast_sha1_dbg_xor4_vmx(c, blk, buf + pos);
+                pos += 64U;
+                blk += 4ULL;
+            }
+#endif
             while (pos + 16U <= len) {
                 fast_sha1_dbg_block(c, blk, out4);
                 wr_be32(ks + 0,  out4[0]);
@@ -763,7 +970,7 @@ int pkg_build_micro_pkg(const char *content_id, const char *game_dir, const char
     wr_be32(meta + 0x14, 5U);          /* contentType = 5 (GameExec -> /dev_hdd0/game/<TID>) */
     wr_be32(meta + 0x18, 3U);
     wr_be32(meta + 0x1C, 4U);
-    wr_be32(meta + 0x20, 0x0EU);       /* packageType = 0xE (normal GameExec) */
+    wr_be32(meta + 0x20, 0x00U);       /* packageType = 0x0 (GameExec + NotOverWrite agar USRDIR aman!) */
     wr_be32(meta + 0x24, 4U);
     wr_be32(meta + 0x28, 8U);
     wr_be16(meta + 0x2C, 0U);          /* secondaryVersion */
@@ -833,22 +1040,42 @@ static int read_pkg_header_size(const char *path, uint64_t *data_sz_out) {
     return 0;
 }
 
-#define PKG_RING_SLOTS 4
-#define PKG_CHUNK_SIZE (1024 * 1024) /* 4 x 1 MB = 4 MB ring buffer: USB NTFS/FAT32 read + AES paralel dengan tulis HDD0 */
+#define PKG_RING_SLOTS 6
+#define PKG_CHUNK_SIZE (1024 * 1024) /* 6 x 1 MB = 6 MB ring buffer: 3-stage pipeline USB Read || AltiVec Decrypt || HDD0 Write */
 
 #ifdef __lv2ppu__
 #define PKG_WR_CMD_WRITE 1ULL
 #define PKG_WR_CMD_EXIT  2ULL
+#define PKG_RD_CMD_FILE  1ULL
+#define PKG_RD_CMD_EXIT  2ULL
+#define PKG_DEC_CMD_DATA 1ULL
+#define PKG_DEC_CMD_EOF  2ULL
 
 typedef struct {
     PkgFile           *volatile f_out;
     uint8_t           *buf[PKG_RING_SLOTS];
+    uint64_t           slot_rel[PKG_RING_SLOTS];
     sys_event_queue_t  q_write;
     sys_event_port_t   p_write;
     sys_event_queue_t  q_free;
     sys_event_port_t   p_free;
     volatile int       err;
 } PkgAsyncWriteCtx;
+
+typedef struct {
+    PkgFile           *volatile f_in;
+    PkgAsyncWriteCtx  *wctx;
+    size_t             buf_sz;
+    uint64_t           start_rel;
+    uint64_t           total_bytes;
+    uint64_t           bytes_read;
+    sys_event_queue_t  q_job;
+    sys_event_port_t   p_job;
+    sys_event_queue_t  q_dec;
+    sys_event_port_t   p_dec;
+    volatile int       cancel;
+    volatile int       err;
+} PkgAsyncReadCtx;
 
 /* =========================================================================
  * Helper Thread Dekripsi Paralel (Memanfaatkan SMT 2-Thread Cell PPU!)
@@ -914,6 +1141,47 @@ static void pkg_writer_thread(void *arg) {
     }
     sysThreadExit(0);
 }
+
+static void pkg_reader_thread(void *arg) {
+    PkgAsyncReadCtx *rctx = (PkgAsyncReadCtx *)arg;
+    sys_event_t jev;
+    for (;;) {
+        if (sysEventQueueReceive(rctx->q_job, &jev, 0) != 0) break;
+        if (jev.data_1 == PKG_RD_CMD_EXIT) break;
+        if (jev.data_1 == PKG_RD_CMD_FILE) {
+            uint64_t rem = rctx->total_bytes;
+            uint64_t cur_rel = rctx->start_rel;
+            rctx->bytes_read = 0;
+            rctx->err = 0;
+            while (rem > 0 && !rctx->cancel && !rctx->wctx->err) {
+                sys_event_t fev;
+                if (sysEventQueueReceive(rctx->wctx->q_free, &fev, 0) != 0) {
+                    rctx->err = -3;
+                    break;
+                }
+                int slot = (int)fev.data_1;
+                if (rctx->cancel || rctx->wctx->err) {
+                    sysEventPortSend(rctx->wctx->p_free, (u64)slot, 0, 0);
+                    break;
+                }
+                size_t want = (rem > (uint64_t)rctx->buf_sz) ? rctx->buf_sz : (size_t)rem;
+                ssize_t nr = pf_read_exact(rctx->f_in, rctx->wctx->buf[slot], want);
+                if (nr <= 0) {
+                    sysEventPortSend(rctx->wctx->p_free, (u64)slot, 0, 0);
+                    rctx->err = -2;
+                    break;
+                }
+                rctx->wctx->slot_rel[slot] = cur_rel;
+                cur_rel          += (uint64_t)nr;
+                rem              -= (uint64_t)nr;
+                rctx->bytes_read += (uint64_t)nr;
+                sysEventPortSend(rctx->p_dec, PKG_DEC_CMD_DATA, (u64)slot, (u64)nr);
+            }
+            sysEventPortSend(rctx->p_dec, PKG_DEC_CMD_EOF, (u64)(rctx->err ? 1ULL : 0ULL), 0);
+        }
+    }
+    sysThreadExit(0);
+}
 #endif
 
 int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
@@ -939,7 +1207,8 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
     }
 
     size_t buf_sz = PKG_CHUNK_SIZE;
-    uint8_t *ring[PKG_RING_SLOTS] = { NULL, NULL, NULL, NULL };
+    uint8_t *ring[PKG_RING_SLOTS];
+    memset(ring, 0, sizeof(ring));
     int ring_ok = 1;
     for (int r = 0; r < PKG_RING_SLOTS; r++) {
         ring[r] = (uint8_t *)memalign(64, buf_sz);
@@ -957,6 +1226,10 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
     PkgAsyncWriteCtx wctx;
     memset(&wctx, 0, sizeof(wctx));
     sys_ppu_thread_t wtid = 0;
+    PkgAsyncReadCtx rctx;
+    memset(&rctx, 0, sizeof(rctx));
+    sys_ppu_thread_t rtid = 0;
+    int reader_ready = 0;
     PkgCryptoWorker cwork;
     memset(&cwork, 0, sizeof(cwork));
     sys_ppu_thread_t cthr = 0;
@@ -989,6 +1262,19 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
                         sysEventPortSend(wctx.p_free, (u64)r, 0, 0);
                     }
                     async_ready = 1;
+                    rctx.wctx   = &wctx;
+                    rctx.buf_sz = buf_sz;
+                    sys_event_queue_attr_t qattr_rj = { SYS_EVENT_QUEUE_FIFO, SYS_EVENT_QUEUE_PPU, "PkgRdJ" };
+                    sys_event_queue_attr_t qattr_dc = { SYS_EVENT_QUEUE_FIFO, SYS_EVENT_QUEUE_PPU, "PkgDcQ" };
+                    if (sysEventQueueCreate(&rctx.q_job, &qattr_rj, SYS_EVENT_QUEUE_KEY_LOCAL, 4) == 0 &&
+                        sysEventQueueCreate(&rctx.q_dec, &qattr_dc, SYS_EVENT_QUEUE_KEY_LOCAL, PKG_RING_SLOTS + 4) == 0 &&
+                        sysEventPortCreate(&rctx.p_job, SYS_EVENT_PORT_LOCAL, SYS_EVENT_PORT_NO_NAME) == 0 &&
+                        sysEventPortCreate(&rctx.p_dec, SYS_EVENT_PORT_LOCAL, SYS_EVENT_PORT_NO_NAME) == 0 &&
+                        sysEventPortConnectLocal(rctx.p_job, rctx.q_job) == 0 &&
+                        sysEventPortConnectLocal(rctx.p_dec, rctx.q_dec) == 0 &&
+                        sysThreadCreate(&rtid, pkg_reader_thread, &rctx, 980, 256 * 1024, THREAD_JOINABLE, "nasiva_pkr") == 0) {
+                        reader_ready = 1;
+                    }
                 } else {
                     sysEventPortDestroy(wctx.p_write);
                     sysEventPortDestroy(wctx.p_free);
@@ -1226,20 +1512,56 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
             }
 
 #ifdef __lv2ppu__
-            /* File kecil <= 256 KB (PARAM.SFO, ICON0.PNG, LIC.DAT) ditulis langsung sinkron;
-             * file besar pakai 4x1MB async writer agar baca USB NTFS & tulis HDD0 jalan paralel. */
+            /* File kecil <= 256 KB ditulis langsung sinkron;
+             * file besar pakai 3-stage parallel pipeline: USB Reader || AltiVec Decrypt || HDD0 Writer! */
             int use_async = (async_ready && items[k].data_sz > (256ULL * 1024ULL)) ? 1 : 0;
+            int use_pipe3 = (use_async && reader_ready) ? 1 : 0;
+            int pipe3_eof = 0;
             if (use_async) {
                 wctx.err   = 0;
                 wctx.f_out = &out_f;
                 __sync_synchronize();
+            }
+            if (use_pipe3) {
+                rctx.f_in        = &pf;
+                rctx.start_rel   = cur_rel;
+                rctx.total_bytes = rem;
+                rctx.bytes_read  = 0;
+                rctx.cancel      = 0;
+                rctx.err         = 0;
+                __sync_synchronize();
+                sysEventPortSend(rctx.p_job, PKG_RD_CMD_FILE, 0, 0);
             }
 #endif
             while (rem > 0) {
                 size_t want = (rem > (uint64_t)buf_sz) ? buf_sz : (size_t)rem;
                 ssize_t nr = 0;
 #ifdef __lv2ppu__
-                if (use_async) {
+                if (use_pipe3) {
+                    sys_event_t dev;
+                    if (sysEventQueueReceive(rctx.q_dec, &dev, 0) != 0) {
+                        snprintf(res.err_msg, sizeof(res.err_msg), "Error antrean pipeline baca");
+                        pkg_ok = 0; break;
+                    }
+                    if (dev.data_1 == PKG_DEC_CMD_EOF) {
+                        pipe3_eof = 1;
+                        if (dev.data_2 != 0 && pkg_ok) {
+                            snprintf(res.err_msg, sizeof(res.err_msg), "Gagal baca USB saat ekstrak PKG");
+                            pkg_ok = 0;
+                        }
+                        break;
+                    }
+                    int slot = (int)dev.data_2;
+                    nr = (ssize_t)dev.data_3;
+                    if (wctx.err) {
+                        sysEventPortSend(wctx.p_free, (u64)slot, 0, 0);
+                        rctx.cancel = 1;
+                        snprintf(res.err_msg, sizeof(res.err_msg), "HDD0 penuh / gagal tulis");
+                        pkg_ok = 0; break;
+                    }
+                    pkg_cipher_xor_mt(&cwork, &cipher, wctx.slot_rel[slot], wctx.buf[slot], (size_t)nr);
+                    sysEventPortSend(wctx.p_write, PKG_WR_CMD_WRITE, (u64)slot, (u64)nr);
+                } else if (use_async) {
                     sys_event_t fev;
                     if (sysEventQueueReceive(wctx.q_free, &fev, 0) != 0) {
                         snprintf(res.err_msg, sizeof(res.err_msg), "Error antrean tulis async");
@@ -1318,6 +1640,9 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
                             overall_cancel = 1;
                             pkg_ok = 0;
                             snprintf(res.err_msg, sizeof(res.err_msg), "Dibatalkan pengguna");
+#ifdef __lv2ppu__
+                            if (use_pipe3) rctx.cancel = 1;
+#endif
                             break;
                         }
                     }
@@ -1327,6 +1652,22 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
             }
 
 #ifdef __lv2ppu__
+            /* Drain reader thread sampai PKG_DEC_CMD_EOF agar pf 100% bebas sebelum lanjut */
+            if (use_pipe3) {
+                if (!pipe3_eof) {
+                    rctx.cancel = 1;
+                    __sync_synchronize();
+                    for (;;) {
+                        sys_event_t dev;
+                        if (sysEventQueueReceive(rctx.q_dec, &dev, 0) != 0) break;
+                        if (dev.data_1 == PKG_DEC_CMD_EOF) { pipe3_eof = 1; break; }
+                        int slot = (int)dev.data_2;
+                        sysEventPortSend(wctx.p_free, (u64)slot, 0, 0);
+                    }
+                }
+                pf_pos = data_off + items[k].data_off + rctx.bytes_read;
+                rctx.f_in = NULL;
+            }
             /* Drain SEMUA slot sebelum menutup out_f agar tidak ada race condition! */
             if (use_async) {
                 int held[PKG_RING_SLOTS];
@@ -1381,18 +1722,13 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
         if (overall_cancel) break;
     }
 
-    /* Build tiny (~35-77 KB) micro-PKGs & trigger webMAN MOD auto-install on return to XMB */
+    /* Build tiny (~35-77 KB) micro-PKGs & trigger webMAN MOD sequential auto-install on return to XMB */
     int micro_queued = 0;
     if (!overall_cancel && strcmp(hdd_root, "/dev_hdd0") == 0 && micro_cnt > 0) {
         int has_wmm = (fs_path_exists("/dev_hdd0/plugins/webftp_server.sprx") ||
                        fs_path_exists("/dev_hdd0/webftp_server.sprx") ||
                        fs_path_exists("/dev_hdd0/tmp/wm_config.bin") ||
                        fs_path_exists("/dev_hdd0/tmp/wmconfig.bin"));
-        char bat_buf[4096];
-        size_t bat_len = 0;
-        if (has_wmm) {
-            bat_len = (size_t)snprintf(bat_buf, sizeof(bat_buf), "wait 2\n");
-        }
 
         for (int m = 0; m < micro_cnt; m++) {
             char gdir[MAX_PATH_LEN], sfo_p[MAX_PATH_LEN];
@@ -1408,32 +1744,49 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
             snprintf(mname, sizeof(mname), "micro_%s.pkg", micro_tids[m]);
             snprintf(mpath, sizeof(mpath), "/dev_hdd0/tmp/nasiva_micro/%s", mname);
             if (pkg_build_micro_pkg(micro_cids[m], gdir, mpath) == 0) {
-                if (has_wmm) {
-                    int w = snprintf(bat_buf + bat_len, sizeof(bat_buf) - bat_len,
-                                     "/install.ps3%s\n", mpath);
-                    if (w > 0 && bat_len + (size_t)w < sizeof(bat_buf) - 64) {
-                        bat_len += (size_t)w;
-                        micro_queued++;
-                    }
-                } else {
+                if (!has_wmm) {
                     char qerr[128] = "";
                     if (fs_queue_pkg_for_xmb(mpath, mname, NULL, NULL, NULL, qerr, sizeof(qerr)) == 0) {
                         micro_queued++;
                     }
+                } else {
+                    micro_queued++;
                 }
             }
         }
 
-        /* Tulis /dev_hdd0/onxmb.bat agar webMAN MOD langsung auto-install micro-PKG saat kembali ke XMB */
+        /* Kumpulkan SEMUA micro_*.pkg di /dev_hdd0/tmp/nasiva_micro/ (termasuk dari batch sebelumnya!)
+         * lalu tulis /dev_hdd0/onxmb.bat dengan jeda "wait 6" antar game agar semua ikon muncul tanpa bentrok */
         if (has_wmm && micro_queued > 0) {
-            int w = snprintf(bat_buf + bat_len, sizeof(bat_buf) - bat_len,
-                             "del /dev_hdd0/onxmb.bat\n\n");
-            if (w > 0 && bat_len + (size_t)w < sizeof(bat_buf)) {
-                bat_len += (size_t)w;
-                PkgFile bf;
-                if (pf_open_write(&bf, "/dev_hdd0/onxmb.bat") == 0) {
-                    pf_write_all(&bf, (const uint8_t *)bat_buf, bat_len);
-                    pf_close(&bf);
+            FileEntry *ment = (FileEntry *)calloc(64, sizeof(FileEntry));
+            int mcnt = ment ? fs_list_dir("/dev_hdd0/tmp/nasiva_micro", ment, 64) : 0;
+            char bat_buf[8192];
+            size_t bat_len = (size_t)snprintf(bat_buf, sizeof(bat_buf), "wait 3\n");
+            int bat_items = 0;
+            for (int i = 0; i < mcnt; i++) {
+                if (ment[i].is_dir) continue;
+                size_t nl = strlen(ment[i].name);
+                if (nl < 5 || strcasecmp(ment[i].name + nl - 4, ".pkg") != 0) continue;
+                int w = snprintf(bat_buf + bat_len, sizeof(bat_buf) - bat_len,
+                                 "/install.ps3/dev_hdd0/tmp/nasiva_micro/%s\nwait 6\n",
+                                 ment[i].name);
+                if (w > 0 && bat_len + (size_t)w < sizeof(bat_buf) - 64) {
+                    bat_len += (size_t)w;
+                    bat_items++;
+                }
+            }
+            free(ment);
+            if (bat_items > 0) {
+                micro_queued = bat_items;
+                int w = snprintf(bat_buf + bat_len, sizeof(bat_buf) - bat_len,
+                                 "del /dev_hdd0/onxmb.bat\n\n");
+                if (w > 0 && bat_len + (size_t)w < sizeof(bat_buf)) {
+                    bat_len += (size_t)w;
+                    PkgFile bf;
+                    if (pf_open_write(&bf, "/dev_hdd0/onxmb.bat") == 0) {
+                        pf_write_all(&bf, (const uint8_t *)bat_buf, bat_len);
+                        pf_close(&bf);
+                    }
                 }
             }
         }
@@ -1457,6 +1810,15 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
         sysEventPortDestroy(cwork.p_done);
         sysEventQueueDestroy(cwork.q_req, 0);
         sysEventQueueDestroy(cwork.q_done, 0);
+    }
+    if (reader_ready) {
+        u64 rret = 0;
+        sysEventPortSend(rctx.p_job, PKG_RD_CMD_EXIT, 0, 0);
+        sysThreadJoin(rtid, &rret);
+        sysEventPortDestroy(rctx.p_job);
+        sysEventPortDestroy(rctx.p_dec);
+        sysEventQueueDestroy(rctx.q_job, 0);
+        sysEventQueueDestroy(rctx.q_dec, 0);
     }
     if (async_ready) {
         sysEventPortSend(wctx.p_write, PKG_WR_CMD_EXIT, 0, 0);
