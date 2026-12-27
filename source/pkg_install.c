@@ -12,17 +12,13 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+#include <stdbool.h>
+
 #ifdef __lv2ppu__
 #include <sys/file.h>
 #include <lv2/sysfs.h>
 #include <sys/thread.h>
 #include <sys/event_queue.h>
-#ifdef __ALTIVEC__
-#include <altivec.h>
-#undef vector
-#undef pixel
-#undef bool
-#endif
 #endif
 
 #ifdef USE_NTFS
@@ -30,6 +26,14 @@
 #endif
 #ifdef USE_EXFAT
 #include "fatfs/ff.h"
+#endif
+
+#if defined(__lv2ppu__) && defined(__ALTIVEC__)
+#include <altivec.h>
+#undef vector
+#undef pixel
+#undef bool
+#define bool _Bool
 #endif
 
 /* =========================================================================
