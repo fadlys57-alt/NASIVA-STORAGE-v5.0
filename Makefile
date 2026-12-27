@@ -52,18 +52,14 @@ $(BUILD):
 			sed -i 's/^#define[[:space:]]\+FF_FS_EXFAT.*/#define FF_FS_EXFAT 1/' "$$FFCONF"; \
 			sed -i 's/^#define[[:space:]]\+FF_LBA64.*/#define FF_LBA64 1/' "$$FFCONF"; \
 		fi; \
-		for f in $$(find /tmp/fatfs_psx/source -name "*.c"); do \
-			sed -i 's/DWORD sector/LBA_t sector/g' "$$f"; \
-		done; \
 		find /tmp/fatfs_psx/include /tmp/fatfs_psx/source -name "*.h" -exec cp {} include/fatfs/ \; ; \
-		rm -f /tmp/fatfs_psx/libfatfs.a; \
-		(cd /tmp/fatfs_psx && env -u MAKEFLAGS -u OUTPUT -u VPATH -u OFILES -u INCLUDE -u DEPSDIR make clean && env -u MAKEFLAGS -u OUTPUT -u VPATH -u OFILES -u INCLUDE -u DEPSDIR make) || ( \
-			for f in $$(find /tmp/fatfs_psx/source -name "*.c"); do \
-				ppu-gcc -O2 -Wall -I/tmp/fatfs_psx/include -I/tmp/fatfs_psx/source -I"$(PSL1GHT)/ppu/include" -c "$$f" -o "/tmp/fatfs_obj/$$(basename "$$f" .c).o"; \
-			done; \
-			ppu-ar rcs /tmp/fatfs_psx/libfatfs.a /tmp/fatfs_obj/*.o; \
-		); \
-		cp /tmp/fatfs_psx/libfatfs.a lib/libfatfs.a; \
+		for f in ff.c ffsystem.c ffunicode.c; do \
+			SRC=$$(find /tmp/fatfs_psx/source -name "$$f" | head -n 1); \
+			if [ -n "$$SRC" ]; then \
+				ppu-gcc -O2 -mcpu=cell -Iinclude/fatfs -I"$(PSL1GHT)/ppu/include" -c "$$SRC" -o "/tmp/fatfs_obj/$$f.o"; \
+			fi; \
+		done; \
+		ppu-ar rcs lib/libfatfs.a /tmp/fatfs_obj/*.o; \
 	fi
 	@[ -d $@ ] || mkdir -p $@
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
