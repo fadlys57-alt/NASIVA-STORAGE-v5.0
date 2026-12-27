@@ -1,3 +1,4 @@
+#include "ps3_ntfs_ro.h"
 #include "hdd_health.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -582,7 +583,7 @@ void usb_speed_classify(double read_mbps, int *rating_out,
 
 #ifdef USE_NTFS
 static int is_ntfs_like(const char *path) {
-    if (!path) return 0;
+    if (!path || ntfsro_is_path(path)) return 0;
     const char *p = (path[0] == '/') ? (path + 1) : path;
     return (strncmp(p, "ntfs", 4) == 0 || strncmp(p, "ext", 3) == 0);
 }
@@ -660,8 +661,9 @@ int usb_speed_test_run(const char *dev_label, const char *dev_tag, const char *d
     const uint64_t min_read_sample = 4ULL * 1024ULL * 1024ULL;
     const uint64_t max_read_bytes  = (uint64_t)USB_READ_BENCH_MB * 1024ULL * 1024ULL;
 
-    int is_ntfs  = 0;
-    int is_exfat = fs_is_exfat_path(dev_path);
+    int is_ntfs   = 0;
+    int is_exfat  = fs_is_exfat_path(dev_path);
+    int is_ntfsro = ntfsro_is_path(dev_path);
 #ifdef USE_NTFS
     is_ntfs = is_ntfs_like(dev_path);
 #endif
@@ -695,6 +697,23 @@ int usb_speed_test_run(const char *dev_label, const char *dev_tag, const char *d
             }
         }
 #endif
+        if (is_ntfsro) {
+            NtfsRoFile *rf = ntfsro_open(sample_path);
+            if (rf) {
+                while (done < target) {
+                    size_t want = (size_t)((target - done > BENCH_CHUNK_SIZE) ? BENCH_CHUNK_SIZE : (target - done));
+                    int64_t nr = ntfsro_read(rf, buf, want);
+                    if (nr <= 0) break;
+                    done += (uint64_t)nr;
+                    if (on_step) {
+                        int pct = 10 + (int)((done * 90ULL) / target);
+                        on_step("Mengukur kecepatan BACA USB (Read-Only)...", sample_name, pct > 100 ? 100 : pct);
+                    }
+                }
+                ntfsro_close(rf);
+                ok = (done >= min_read_sample);
+            }
+        }
 #ifdef USE_EXFAT
         if (is_exfat) {
             char fpath[MAX_PATH_LEN];
@@ -718,7 +737,7 @@ int usb_speed_test_run(const char *dev_label, const char *dev_tag, const char *d
             }
         }
 #endif
-        if (!is_ntfs && !is_exfat) {
+        if (!is_ntfs && !is_exfat && !is_ntfsro) {
 #ifdef __lv2ppu__
             s32 fd = -1;
             if (sysLv2FsOpen(sample_path, SYS_O_RDONLY, &fd, 0, NULL, 0) == 0) {
@@ -839,7 +858,7 @@ int usb_speed_test_run(const char *dev_label, const char *dev_tag, const char *d
         }
     }
 #endif
-    if (!is_ntfs && !is_exfat) {
+    if (!is_ntfs && !is_exfat && !is_ntfsro) {
 #ifdef __lv2ppu__
         s32 fd = -1;
         if (sysLv2FsOpen(tmp_path, SYS_O_WRONLY | SYS_O_CREAT | SYS_O_TRUNC, &fd, 0666, NULL, 0) == 0) {
@@ -915,8 +934,22 @@ int usb_quick_speed_probe(const char *dev_path, double *mbps_out, int *rating_ou
     double t0 = bench_time_sec();
     int ok = 0;
 
-    int is_ntfs  = 0;
-    int is_exfat = fs_is_exfat_path(dev_path);
+    int is_ntfs   = 0;
+    int is_exfat  = fs_is_exfat_path(dev_path);
+    int is_ntfsro = ntfsro_is_path(dev_path);
+    if (is_ntfsro) {
+        NtfsRoFile *rf = ntfsro_open(sample_path);
+        if (rf) {
+            while (done < target) {
+                size_t want = (size_t)((target - done > BENCH_CHUNK_SIZE) ? BENCH_CHUNK_SIZE : (target - done));
+                int64_t nr = ntfsro_read(rf, buf, want);
+                if (nr <= 0) break;
+                done += (uint64_t)nr;
+            }
+            ntfsro_close(rf);
+            ok = (done >= min_sample);
+        }
+    }
 #ifdef USE_NTFS
     is_ntfs = is_ntfs_like(dev_path);
     if (is_ntfs) {
@@ -954,7 +987,7 @@ int usb_quick_speed_probe(const char *dev_path, double *mbps_out, int *rating_ou
         }
     }
 #endif
-    if (!is_ntfs && !is_exfat) {
+    if (!is_ntfs && !is_exfat && !is_ntfsro) {
 #ifdef __lv2ppu__
         s32 fd = -1;
         if (sysLv2FsOpen(sample_path, SYS_O_RDONLY, &fd, 0, NULL, 0) == 0) {

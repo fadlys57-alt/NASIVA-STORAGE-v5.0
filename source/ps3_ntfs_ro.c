@@ -17,7 +17,7 @@
 #endif
 
 #define NTFSRO_MAX_XFER_SECTORS 128U /* 64 KB per LV2 sys_storage_read (stabil di semua USB bridge) */
-#define NTFSRO_CACHE_SIZE       (64U * 1024U)
+#define NTFSRO_CACHE_SIZE       (512U * 1024U)
 
 typedef struct {
     int64_t  lcn; /* -1 = sparse */
