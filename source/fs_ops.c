@@ -33,9 +33,7 @@ static int      g_ntfs_count  = 0;
 #endif
 
 #ifdef USE_EXFAT
-#define DIR FF_DIR
 #include "fatfs/ff.h"
-#undef DIR
 #if defined(__has_include)
 #  if __has_include("fatfs/fflib.h")
 #    include "fatfs/fflib.h"
@@ -562,7 +560,7 @@ int fs_list_dir(const char *path, FileEntry *entries, int max_entries) {
         if (fs_exfat_resolve_path(path, fpath, sizeof(fpath)) != 0) return 0;
         size_t fl = strlen(fpath);
         if (fl > 3 && fpath[fl - 1] == '/') fpath[fl - 1] = '\0';
-        FF_DIR dir;
+        FDIR dir;
         if (f_opendir(&dir, fpath) != FR_OK) return 0;
         FILINFO fno;
         while (count < max_entries && f_readdir(&dir, &fno) == FR_OK && fno.fname[0] != '\0') {
@@ -701,7 +699,7 @@ int fs_count_tree_items(const char *path) {
         int is_dir = 0;
         if (fs_stat_size(path, NULL, &is_dir) != 0) return 0;
         if (!is_dir) return 1;
-        FF_DIR dir;
+        FDIR dir;
         if (f_opendir(&dir, fpath) != FR_OK) return 1;
         int total = 1;
         FILINFO fno;
@@ -849,7 +847,7 @@ int fs_delete_recursive_cb(const char *path, int *done_cnt, int total_est,
             if (on_del) on_del(cur, total_est, base, userdata);
             return r;
         }
-        FF_DIR dir;
+        FDIR dir;
         if (f_opendir(&dir, fpath) != FR_OK) return -1;
         FILINFO fno;
         while (f_readdir(&dir, &fno) == FR_OK && fno.fname[0] != '\0') {
@@ -1029,7 +1027,7 @@ static int collect_dir_recursive(const char *src_path, const char *dst_path,
         if (fs_exfat_resolve_path(src_path, fsrc, sizeof(fsrc)) != 0) return -1;
         size_t fl = strlen(fsrc);
         if (fl > 3 && fsrc[fl - 1] == '/') fsrc[fl - 1] = '\0';
-        FF_DIR dir;
+        FDIR dir;
         if (f_opendir(&dir, fsrc) != FR_OK) return -1;
         FILINFO fno;
         while (*task_count < max_tasks && f_readdir(&dir, &fno) == FR_OK && fno.fname[0] != '\0') {

@@ -22,9 +22,7 @@
 #include "ntfs.h"
 #endif
 #ifdef USE_EXFAT
-#define DIR FF_DIR
 #include "fatfs/ff.h"
-#undef DIR
 #endif
 
 /* =========================================================================
