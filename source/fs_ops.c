@@ -1,3 +1,4 @@
+#include <errno.h>
 #include "fs_ops.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -231,31 +232,35 @@ static double get_time_sec(void) {
 }
 
 static int g_ntfs_last_rc = 0;
+static int g_ntfs_last_err = 0;
 
 int fs_ntfs_mount_all(void) {
 #ifdef USE_NTFS
     fs_ntfs_unmount_all();
     g_ntfs_last_rc = 0;
-    /* Prioritaskan mount standar v5.0 (RW) terlebih dahulu tanpa diganggu driver lain,
-     * lalu fallback otomatis ke READ-ONLY jika partisi dirty/Fast Startup Windows. */
-    int rc = ntfsMountAll(&g_ntfs_mounts, NTFS_DEFAULT | NTFS_RECOVER);
-    g_ntfs_last_rc = rc;
-    if (rc > 0) {
-        g_ntfs_count = rc;
-        return g_ntfs_count;
+    g_ntfs_last_err = 0;
+    /* 3 tahap mount:
+     * 1) RW + RECOVER (standar)
+     * 2) RW tanpa RECOVER (melewati $LogFile v2.0 Windows 10/11 yang sering ditolak libntfs_ext)
+     * 3) READ-ONLY tanpa RECOVER (ala mmCM PFS Driver untuk partisi dirty/Fast Startup) */
+    static const uint32_t mount_flags[3] = {
+        NTFS_DEFAULT | NTFS_RECOVER,
+        NTFS_DEFAULT,
+        NTFS_DEFAULT | NTFS_READ_ONLY
+    };
+    for (int pass = 0; pass < 3; pass++) {
+        if (pass == 1) usleep(250000U);
+        errno = 0;
+        int rc = ntfsMountAll(&g_ntfs_mounts, mount_flags[pass]);
+        g_ntfs_last_rc  = rc;
+        g_ntfs_last_err = errno;
+        if (rc > 0) {
+            g_ntfs_count = rc;
+            return g_ntfs_count;
+        }
+        if (g_ntfs_mounts) { free(g_ntfs_mounts); g_ntfs_mounts = NULL; }
+        g_ntfs_count = 0;
     }
-    if (g_ntfs_mounts) { free(g_ntfs_mounts); g_ntfs_mounts = NULL; }
-    g_ntfs_count = 0;
-
-    usleep(500000U);
-    rc = ntfsMountAll(&g_ntfs_mounts, NTFS_DEFAULT | NTFS_RECOVER | NTFS_READ_ONLY);
-    g_ntfs_last_rc = rc;
-    if (rc > 0) {
-        g_ntfs_count = rc;
-        return g_ntfs_count;
-    }
-    if (g_ntfs_mounts) { free(g_ntfs_mounts); g_ntfs_mounts = NULL; }
-    g_ntfs_count = 0;
     return 0;
 #else
     return 0;
@@ -510,19 +515,50 @@ void fs_get_usb_diag(char *out, size_t out_len) {
         u32 nr = 0;
         s32 rc_rd = -1;
         { lv2syscall7(602, h, 0, 0, 1, (u64)sec0, (u64)&nr, 0); rc_rd = (s32)p1; }
-        { lv2syscall1(601, h); }
         if (rc_rd != 0 || nr == 0) {
-            snprintf(out, out_len, "USB%d: %uB rd=%d ntfs=%d", port, (unsigned)sec_sz, (int)rc_rd, g_ntfs_last_rc);
+            lv2syscall1(601, h);
+            snprintf(out, out_len, "USB%d: %uB rd=%d err=%d", port, (unsigned)sec_sz, (int)rc_rd, g_ntfs_last_err);
             return;
         }
-        uint8_t ptype = 0;
+        uint8_t  ptype = 0;
+        uint32_t lba_start = 0;
         for (int e = 0; e < 4; e++) {
-            uint8_t t = sec0[446 + e * 16 + 4];
-            if (t != 0) { ptype = t; break; }
+            const uint8_t *pe = sec0 + 446 + e * 16;
+            if (pe[4] != 0) {
+                ptype = pe[4];
+                lba_start = (uint32_t)pe[8] | ((uint32_t)pe[9] << 8) |
+                            ((uint32_t)pe[10] << 16) | ((uint32_t)pe[11] << 24);
+                break;
+            }
         }
         int sig_ok = (sec0[510] == 0x55 && sec0[511] == 0xAA);
-        snprintf(out, out_len, "USB%d: %uB %s p=%02X ntfs=%d",
-                 port, (unsigned)sec_sz, sig_ok ? "MBR" : "RAW", (unsigned)ptype, g_ntfs_last_rc);
+        char oem[9] = "?";
+        unsigned cl_kb = 0;
+        if (sig_ok && lba_start > 0) {
+            uint8_t vbr[4096] __attribute__((aligned(16)));
+            memset(vbr, 0, sizeof(vbr));
+            u32 nr2 = 0;
+            s32 rc_vbr = -1;
+            { lv2syscall7(602, h, 0, (u64)lba_start, 1, (u64)vbr, (u64)&nr2, 0); rc_vbr = (s32)p1; }
+            if (rc_vbr == 0 && nr2 > 0) {
+                for (int k = 0; k < 8; k++) {
+                    uint8_t c = vbr[3 + k];
+                    oem[k] = (c >= 32 && c < 127) ? (char)c : ' ';
+                }
+                oem[8] = '\0';
+                for (int k = 7; k >= 0 && oem[k] == ' '; k--) oem[k] = '\0';
+                uint16_t bps = (uint16_t)vbr[11] | ((uint16_t)vbr[12] << 8);
+                uint8_t  spc = vbr[13];
+                if (bps >= 512 && spc > 0) {
+                    if (spc <= 128) cl_kb = ((unsigned)bps * (unsigned)spc) / 1024U;
+                    else            cl_kb = (bps * (1U << (256U - (unsigned)spc))) / 1024U;
+                }
+            }
+        }
+        { lv2syscall1(601, h); }
+        snprintf(out, out_len, "USB%d:%uB %s p=%02X %s cl=%uK e=%d",
+                 port, (unsigned)sec_sz, sig_ok ? "MBR" : "RAW",
+                 (unsigned)ptype, oem[0] ? oem : "?", cl_kb, g_ntfs_last_err);
         return;
     }
     snprintf(out, out_len, "LV2 USB: tidak terdeteksi (ntfs=%d)", g_ntfs_last_rc);
