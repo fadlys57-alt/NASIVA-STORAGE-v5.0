@@ -7,6 +7,7 @@
 #include "fs_ops.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <malloc.h>
 #include <string.h>
 #include <strings.h>
 #include <ctype.h>
@@ -16,7 +17,7 @@
 #include <sys/file.h>
 #endif
 
-#define NTFSRO_MAX_XFER_SECTORS 128U /* 64 KB per LV2 sys_storage_read (stabil di semua USB bridge) */
+#define NTFSRO_MAX_XFER_BYTES   (256U * 1024U) /* 256 KB per LV2 sys_storage_read (auto-fallback 128KB/64KB) */
 #define NTFSRO_CACHE_SIZE       (512U * 1024U)
 
 typedef struct {
@@ -30,6 +31,7 @@ typedef struct {
     uint64_t dev_id;
     uint32_t handle;
     uint32_t dev_sec_sz;
+    uint32_t max_xfer_sec;
     uint64_t part_lba;       /* partition start in dev sectors */
     uint32_t bps;            /* NTFS bytes per sector */
     uint32_t spc;            /* NTFS sectors per cluster */
@@ -95,37 +97,64 @@ static s32 ro_lv2_info(u64 dev, void *info) {
 }
 #endif
 
-static int raw_read_sectors(uint32_t handle, uint32_t sec_sz, uint64_t lba, uint32_t count, uint8_t *buf) {
+static int raw_read_sectors_ex(uint32_t handle, uint32_t sec_sz, uint32_t *max_xfer_io,
+                               uint64_t lba, uint32_t count, uint8_t *buf) {
 #ifdef __lv2ppu__
+    uint32_t cap = (max_xfer_io && *max_xfer_io > 0) ? *max_xfer_io : (NTFSRO_MAX_XFER_BYTES / (sec_sz ? sec_sz : 512U));
+    if (cap == 0) cap = 128U;
+    uint32_t min_cap = (64U * 1024U) / (sec_sz ? sec_sz : 512U);
+    if (min_cap == 0) min_cap = 16U;
+
     uint32_t done = 0;
     while (done < count) {
         uint32_t chunk = count - done;
-        if (chunk > NTFSRO_MAX_XFER_SECTORS) chunk = NTFSRO_MAX_XFER_SECTORS;
+        if (chunk > cap) chunk = cap;
         u32 nr = 0;
         s32 rc = ro_lv2_read(handle, lba + done, chunk, buf + ((size_t)done * sec_sz), &nr);
-        if (rc != 0 || nr == 0) return -1;
+        if (rc != 0 || nr == 0) {
+            /* Auto-fallback: jika USB bridge menolak transfer >64 KB, turunkan setengah dan ulangi */
+            if (chunk > min_cap) {
+                cap = chunk / 2U;
+                if (cap < min_cap) cap = min_cap;
+                if (max_xfer_io) *max_xfer_io = cap;
+                continue;
+            }
+            return -1;
+        }
         done += (uint32_t)nr;
     }
     return 0;
 #else
-    (void)handle; (void)sec_sz; (void)lba; (void)count; (void)buf;
+    (void)handle; (void)sec_sz; (void)max_xfer_io; (void)lba; (void)count; (void)buf;
     return -1;
 #endif
 }
 
-/* Read arbitrary byte range relative to partition start */
-static int vol_read_bytes(const NtfsRoVol *v, uint64_t part_off, uint32_t len, uint8_t *out) {
+static int raw_read_sectors(uint32_t handle, uint32_t sec_sz, uint64_t lba, uint32_t count, uint8_t *buf) {
+    return raw_read_sectors_ex(handle, sec_sz, NULL, lba, count, buf);
+}
+
+/* Read arbitrary byte range relative to partition start (zero-copy DMA jika aligned!) */
+static int vol_read_bytes(const NtfsRoVol *v_in, uint64_t part_off, uint32_t len, uint8_t *out) {
+    NtfsRoVol *v = (NtfsRoVol *)v_in;
     if (!v || !v->active || len == 0) return 0;
     uint32_t ssz = v->dev_sec_sz;
     uint64_t start_sec = part_off / ssz;
     uint32_t lead_off  = (uint32_t)(part_off % ssz);
     uint32_t total_sec = (uint32_t)((lead_off + len + ssz - 1U) / ssz);
 
+    /* Fast path: zero malloc, zero memcpy, zero free untuk bacaan ISO/PKG/benchmark */
+    if (lead_off == 0 && (len % ssz) == 0 && (((uintptr_t)out & 15U) == 0)) {
+        return raw_read_sectors_ex(v->handle, ssz, &v->max_xfer_sec,
+                                   v->part_lba + start_sec, total_sec, out);
+    }
+
     uint8_t *tmp = (uint8_t *)malloc((size_t)total_sec * ssz + 32U);
     if (!tmp) return -1;
     uint8_t *aligned = (uint8_t *)(((uintptr_t)tmp + 15U) & ~(uintptr_t)15U);
 
-    int rc = raw_read_sectors(v->handle, ssz, v->part_lba + start_sec, total_sec, aligned);
+    int rc = raw_read_sectors_ex(v->handle, ssz, &v->max_xfer_sec,
+                                 v->part_lba + start_sec, total_sec, aligned);
     if (rc == 0) {
         memcpy(out, aligned + lead_off, len);
     }
@@ -583,6 +612,7 @@ static int try_mount_partition(int port, uint64_t dev_id, uint32_t handle,
     v->dev_id       = dev_id;
     v->handle       = handle;
     v->dev_sec_sz   = dev_sec_sz;
+    v->max_xfer_sec = NTFSRO_MAX_XFER_BYTES / (dev_sec_sz ? dev_sec_sz : 512U);
     v->part_lba     = part_lba;
     v->bps          = bps;
     v->spc          = spc;
@@ -817,7 +847,8 @@ NtfsRoFile *ntfsro_open(const char *path) {
         f->runs      = da.runs;
         f->run_count = da.run_count;
         da.runs      = NULL;
-        f->cache_buf = (uint8_t *)malloc(NTFSRO_CACHE_SIZE);
+        f->cache_buf = (uint8_t *)memalign(64, NTFSRO_CACHE_SIZE);
+        if (!f->cache_buf) f->cache_buf = (uint8_t *)malloc(NTFSRO_CACHE_SIZE);
     }
     attr_result_free(&da);
     return f;
@@ -863,7 +894,7 @@ int64_t ntfsro_read(NtfsRoFile *f, void *buf, size_t len) {
 
         /* Large aligned read (>= 64 KB): read directly into dst without double copy */
         if (len - done >= NTFSRO_CACHE_SIZE) {
-            uint32_t chunk = (len - done > 256U * 1024U) ? (256U * 1024U) : (uint32_t)(len - done);
+            uint32_t chunk = (len - done > 2048U * 1024U) ? (2048U * 1024U) : (uint32_t)(len - done);
             if (read_from_runs(v, f->runs, f->run_count, f->pos, chunk, dst + done) != 0) {
                 return (done > 0) ? (int64_t)done : -1;
             }

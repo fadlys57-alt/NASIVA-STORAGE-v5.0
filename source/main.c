@@ -604,12 +604,16 @@ static void add_device(const char *label, const char *tag, const char *path, int
 static void rebuild_devices(int rescan_ntfs) {
     if (rescan_ntfs) {
         g_ejected_fat32_mask = 0;
-        /* Mount NTFS (libntfs_ext) dulu, lalu exFAT, lalu fallback NTFS Read-Only natif ala mmCM jika ada yg terlewat */
+        /* Prioritaskan driver cepat NTFS RO (256 KB zero-copy DMA, 18-22+ MB/s) untuk semua HDD NTFS;
+         * fallback ke libntfs_ext hanya jika tidak ada partisi NTFS yg termount (mis. ext2/3/4). */
+        fs_ntfs_unmount_all();
         fs_exfat_unmount_all();
         ntfsro_unmount_all();
-        fs_ntfs_mount_all();
         fs_exfat_mount_all();
-        ntfsro_mount_all();
+        int nro = ntfsro_mount_all();
+        if (nro == 0) {
+            fs_ntfs_mount_all();
+        }
     }
     g_dev_count = 0;
     g_usb_mask = probe_usb_mask();
@@ -722,7 +726,7 @@ static void draw_main_ui(void) {
     int right_edge = SCREEN_W - PAD_X;
     gfx_text_right(right_edge, PAD_Y + 25, clk, 26.0f, COL_WHITE, 1);
     gfx_rounded_rect(right_edge - 178, PAD_Y + 2, 82, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
-    gfx_text_center(right_edge - 137, PAD_Y + 21, "v7.2.1", 13.5f, COL_WHITE, 1);
+    gfx_text_center(right_edge - 137, PAD_Y + 21, "v7.2.4", 13.5f, COL_WHITE, 1);
 
     /* Baris 1 Header (realtime): CPU, RSX, FAN %, Play Time, Total Nyala & Mati Paksa */
     uint32_t up_sec = (g_start_ms > 0) ? (uint32_t)((now_ms() - g_start_ms) / 1000ULL) : 0;

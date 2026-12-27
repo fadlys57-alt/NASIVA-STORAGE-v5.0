@@ -682,6 +682,7 @@ int usb_speed_test_run(const char *dev_label, const char *dev_tag, const char *d
             norm_ntfs_path(sample_path, npath, sizeof(npath));
             int fd = ps3ntfs_open(npath, O_RDONLY, 0);
             if (fd >= 0) {
+                t0 = bench_time_sec();
                 while (done < target) {
                     size_t want = (size_t)((target - done > BENCH_CHUNK_SIZE) ? BENCH_CHUNK_SIZE : (target - done));
                     ssize_t nr = ps3ntfs_read(fd, (char *)buf, want);
@@ -700,6 +701,7 @@ int usb_speed_test_run(const char *dev_label, const char *dev_tag, const char *d
         if (is_ntfsro) {
             NtfsRoFile *rf = ntfsro_open(sample_path);
             if (rf) {
+                t0 = bench_time_sec();
                 while (done < target) {
                     size_t want = (size_t)((target - done > BENCH_CHUNK_SIZE) ? BENCH_CHUNK_SIZE : (target - done));
                     int64_t nr = ntfsro_read(rf, buf, want);
@@ -720,6 +722,8 @@ int usb_speed_test_run(const char *dev_label, const char *dev_tag, const char *d
             if (fs_exfat_resolve_path(sample_path, fpath, sizeof(fpath)) == 0) {
                 FIL *ff = (FIL *)malloc(sizeof(FIL));
                 if (ff && f_open(ff, fpath, FA_READ) == FR_OK) {
+                t0 = bench_time_sec();
+                    t0 = bench_time_sec();
                     while (done < target) {
                         UINT want = (UINT)((target - done > BENCH_CHUNK_SIZE) ? BENCH_CHUNK_SIZE : (target - done));
                         UINT nr = 0;
@@ -741,6 +745,7 @@ int usb_speed_test_run(const char *dev_label, const char *dev_tag, const char *d
 #ifdef __lv2ppu__
             s32 fd = -1;
             if (sysLv2FsOpen(sample_path, SYS_O_RDONLY, &fd, 0, NULL, 0) == 0) {
+            t0 = bench_time_sec();
                 while (done < target) {
                     u64 want = (target - done > BENCH_CHUNK_SIZE) ? BENCH_CHUNK_SIZE : (target - done);
                     u64 nr = 0;
@@ -921,7 +926,7 @@ int usb_quick_speed_probe(const char *dev_path, double *mbps_out, int *rating_ou
     find_large_file_on_usb(dev_path, 0, sample_path, sizeof(sample_path), sample_name, sizeof(sample_name), &sample_size);
 
     const uint64_t min_sample = 2ULL * 1024ULL * 1024ULL;
-    const uint64_t max_probe  = 4ULL * 1024ULL * 1024ULL;
+    const uint64_t max_probe  = 8ULL * 1024ULL * 1024ULL;
     if (sample_size < min_sample || sample_path[0] == '\0') return -1;
 
     uint8_t *buf = (uint8_t *)memalign(64, BENCH_CHUNK_SIZE);
@@ -940,6 +945,7 @@ int usb_quick_speed_probe(const char *dev_path, double *mbps_out, int *rating_ou
     if (is_ntfsro) {
         NtfsRoFile *rf = ntfsro_open(sample_path);
         if (rf) {
+            t0 = bench_time_sec();
             while (done < target) {
                 size_t want = (size_t)((target - done > BENCH_CHUNK_SIZE) ? BENCH_CHUNK_SIZE : (target - done));
                 int64_t nr = ntfsro_read(rf, buf, want);
@@ -957,6 +963,7 @@ int usb_quick_speed_probe(const char *dev_path, double *mbps_out, int *rating_ou
         norm_ntfs_path(sample_path, npath, sizeof(npath));
         int fd = ps3ntfs_open(npath, O_RDONLY, 0);
         if (fd >= 0) {
+            t0 = bench_time_sec();
             while (done < target) {
                 size_t want = (size_t)((target - done > BENCH_CHUNK_SIZE) ? BENCH_CHUNK_SIZE : (target - done));
                 ssize_t nr = ps3ntfs_read(fd, (char *)buf, want);
@@ -991,6 +998,7 @@ int usb_quick_speed_probe(const char *dev_path, double *mbps_out, int *rating_ou
 #ifdef __lv2ppu__
         s32 fd = -1;
         if (sysLv2FsOpen(sample_path, SYS_O_RDONLY, &fd, 0, NULL, 0) == 0) {
+            t0 = bench_time_sec();
             while (done < target) {
                 u64 want = (target - done > BENCH_CHUNK_SIZE) ? BENCH_CHUNK_SIZE : (target - done);
                 u64 nr = 0;
