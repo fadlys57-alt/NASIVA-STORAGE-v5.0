@@ -40,6 +40,31 @@ export INCLUDE  := $(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) -I$(CURDIR)/$(B
 .PHONY: $(BUILD) clean pkg
 
 $(BUILD):
+	@if [ ! -f include/fatfs/ff.h ] || [ ! -f lib/libfatfs.a ]; then \
+		echo "Menyiapkan libfatfs (exFAT + GPT)..."; \
+		rm -rf /tmp/fatfs_psx /tmp/fatfs_obj; \
+		mkdir -p /tmp/fatfs_psx /tmp/fatfs_obj lib include/fatfs; \
+		curl -sL https://github.com/lmirel/fatfs_psx/archive/refs/heads/master.tar.gz | tar xz --strip-components=1 -C /tmp/fatfs_psx; \
+		FFCONF=$$(find /tmp/fatfs_psx -name "ffconf.h" | head -n 1); \
+		if [ -n "$$FFCONF" ]; then \
+			sed -i 's/^#define[[:space:]]\+FF_FS_READONLY.*/#define FF_FS_READONLY 0/' "$$FFCONF"; \
+			sed -i 's/^#define[[:space:]]\+FF_FS_MINIMIZE.*/#define FF_FS_MINIMIZE 0/' "$$FFCONF"; \
+			sed -i 's/^#define[[:space:]]\+FF_FS_EXFAT.*/#define FF_FS_EXFAT 1/' "$$FFCONF"; \
+			sed -i 's/^#define[[:space:]]\+FF_LBA64.*/#define FF_LBA64 1/' "$$FFCONF"; \
+		fi; \
+		for f in $$(find /tmp/fatfs_psx/source -name "*.c"); do \
+			sed -i 's/DWORD sector/LBA_t sector/g' "$$f"; \
+		done; \
+		find /tmp/fatfs_psx/include /tmp/fatfs_psx/source -name "*.h" -exec cp {} include/fatfs/ \; ; \
+		rm -f /tmp/fatfs_psx/libfatfs.a; \
+		(cd /tmp/fatfs_psx && env -u MAKEFLAGS -u OUTPUT -u VPATH -u OFILES -u INCLUDE -u DEPSDIR make clean && env -u MAKEFLAGS -u OUTPUT -u VPATH -u OFILES -u INCLUDE -u DEPSDIR make) || ( \
+			for f in $$(find /tmp/fatfs_psx/source -name "*.c"); do \
+				ppu-gcc -O2 -Wall -I/tmp/fatfs_psx/include -I/tmp/fatfs_psx/source -I"$(PSL1GHT)/ppu/include" -c "$$f" -o "/tmp/fatfs_obj/$$(basename "$$f" .c).o"; \
+			done; \
+			ppu-ar rcs /tmp/fatfs_psx/libfatfs.a /tmp/fatfs_obj/*.o; \
+		); \
+		cp /tmp/fatfs_psx/libfatfs.a lib/libfatfs.a; \
+	fi
 	@[ -d $@ ] || mkdir -p $@
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
