@@ -1,3 +1,4 @@
+#include "ps3_ntfs_ro.h"
 #include "pkg_install.h"
 #include "mbedtls/sha1.h"
 #include <ctype.h>
@@ -231,7 +232,9 @@ static void pkg_cipher_xor(PkgCipher *c, uint64_t rel_off, uint8_t *buf, size_t 
 typedef struct {
     int use_ntfs;
     int use_exfat;
+    int use_ntfsro;
     int fd;
+    NtfsRoFile *ro;
 #ifdef USE_EXFAT
     FIL *ff;
 #endif
@@ -239,7 +242,7 @@ typedef struct {
 
 #ifdef USE_NTFS
 static int pkg_is_ntfs(const char *path) {
-    if (!path) return 0;
+    if (!path || ntfsro_is_path(path)) return 0;
     const char *p = (path[0] == '/') ? (path + 1) : path;
     return (strncasecmp(p, "ntfs", 4) == 0 || strncasecmp(p, "ext", 3) == 0) && strchr(p, ':') != NULL;
 }
@@ -252,6 +255,12 @@ static void pkg_ntfs_norm(const char *in, char *out, size_t out_len) {
 static int pf_open_read(PkgFile *pf, const char *path) {
     memset(pf, 0, sizeof(*pf));
     pf->fd = -1;
+    if (ntfsro_is_path(path)) {
+        pf->ro = ntfsro_open(path);
+        if (!pf->ro) return -1;
+        pf->use_ntfsro = 1;
+        return 0;
+    }
 #ifdef USE_EXFAT
     if (fs_is_exfat_path(path)) {
         char fpath[MAX_PATH_LEN];
@@ -321,6 +330,9 @@ static int pf_open_write(PkgFile *pf, const char *path) {
 }
 
 static int pf_seek(PkgFile *pf, uint64_t offset) {
+    if (pf->use_ntfsro && pf->ro) {
+        return ntfsro_seek(pf->ro, offset);
+    }
 #ifdef USE_EXFAT
     if (pf->use_exfat && pf->ff) {
         return (f_lseek(pf->ff, (FSIZE_t)offset) == FR_OK) ? 0 : -1;
@@ -343,6 +355,9 @@ static ssize_t pf_read_exact(PkgFile *pf, uint8_t *buf, size_t len) {
     size_t done = 0;
     while (done < len) {
         ssize_t n = 0;
+        if (pf->use_ntfsro && pf->ro) {
+            n = (ssize_t)ntfsro_read(pf->ro, buf + done, len - done);
+        } else
 #ifdef USE_EXFAT
         if (pf->use_exfat && pf->ff) {
             UINT br = 0;
@@ -400,6 +415,12 @@ static int pf_write_all(PkgFile *pf, const uint8_t *buf, size_t len) {
 }
 
 static void pf_close(PkgFile *pf) {
+    if (pf->use_ntfsro && pf->ro) {
+        ntfsro_close(pf->ro);
+        pf->ro = NULL;
+        pf->use_ntfsro = 0;
+        return;
+    }
 #ifdef USE_EXFAT
     if (pf->use_exfat && pf->ff) {
         f_close(pf->ff);

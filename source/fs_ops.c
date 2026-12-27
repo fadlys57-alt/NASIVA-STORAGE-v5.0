@@ -1,5 +1,6 @@
 #include <errno.h>
 #include "fs_ops.h"
+#include "ps3_ntfs_ro.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -327,9 +328,10 @@ int fs_eject_fat32_usb(const char *dev_path) {
 }
 
 int fs_eject_all_usb(int *ntfs_done, int *fat32_done) {
-    int n_cnt = fs_get_ntfs_count() + fs_get_exfat_count();
+    int n_cnt = fs_get_ntfs_count() + fs_get_exfat_count() + ntfsro_get_count();
     fs_ntfs_unmount_all();
     fs_exfat_unmount_all();
+    ntfsro_unmount_all();
     if (ntfs_done) *ntfs_done = n_cnt;
 
     int f_cnt = 0;
@@ -587,7 +589,7 @@ const char *fs_get_exfat_name(int index) {
 
 #ifdef USE_NTFS
 static int is_ntfs_path(const char *path) {
-    if (!path) return 0;
+    if (!path || ntfsro_is_path(path)) return 0;
     const char *p = (path[0] == '/') ? (path + 1) : path;
     return (strncmp(p, "ntfs", 4) == 0 || strncmp(p, "ext", 3) == 0);
 }
@@ -608,6 +610,13 @@ static void join_path(const char *base, const char *name, char *out, size_t out_
 }
 
 static int fs_stat_size(const char *path, uint64_t *size_out, int *is_dir_out) {
+    if (ntfsro_is_path(path)) {
+        int is_d = 0; uint64_t sz = 0;
+        if (ntfsro_stat(path, &is_d, &sz) != 0) return -1;
+        if (size_out)   *size_out   = sz;
+        if (is_dir_out) *is_dir_out = is_d;
+        return 0;
+    }
 #ifdef USE_EXFAT
     if (fs_is_exfat_path(path)) {
         char fpath[MAX_PATH_LEN];
@@ -665,6 +674,22 @@ static int entry_cmp(const void *a, const void *b) {
 
 int fs_list_dir(const char *path, FileEntry *entries, int max_entries) {
     int count = 0;
+
+    if (ntfsro_is_path(path)) {
+        NtfsRoDirEnt *tmp = (NtfsRoDirEnt *)malloc((size_t)max_entries * sizeof(NtfsRoDirEnt));
+        if (!tmp) return 0;
+        int n = ntfsro_list_dir(path, tmp, max_entries);
+        for (int i = 0; i < n && count < max_entries; i++) {
+            memset(&entries[count], 0, sizeof(FileEntry));
+            strncpy(entries[count].name, tmp[i].name, sizeof(entries[count].name) - 1);
+            entries[count].is_dir = tmp[i].is_dir;
+            entries[count].size   = tmp[i].size;
+            count++;
+        }
+        free(tmp);
+        if (count > 1) qsort(entries, (size_t)count, sizeof(FileEntry), entry_cmp);
+        return count;
+    }
 
 #ifdef USE_EXFAT
     if (fs_is_exfat_path(path)) {
@@ -802,6 +827,23 @@ int fs_mkdir_p(const char *path) {
 }
 
 int fs_count_tree_items(const char *path) {
+    if (ntfsro_is_path(path)) {
+        int is_d = 0;
+        if (ntfsro_stat(path, &is_d, NULL) != 0) return 0;
+        if (!is_d) return 1;
+        int total = 1;
+        NtfsRoDirEnt *ents = (NtfsRoDirEnt *)malloc(512U * sizeof(NtfsRoDirEnt));
+        if (ents) {
+            int n = ntfsro_list_dir(path, ents, 512);
+            for (int i = 0; i < n; i++) {
+                char child[MAX_PATH_LEN];
+                join_path(path, ents[i].name, child, sizeof(child));
+                total += ents[i].is_dir ? fs_count_tree_items(child) : 1;
+            }
+            free(ents);
+        }
+        return total;
+    }
 #ifdef USE_EXFAT
     if (fs_is_exfat_path(path)) {
         char fpath[MAX_PATH_LEN];
@@ -1133,6 +1175,25 @@ static int add_file_task(const char *src_path, const char *dst_path, uint64_t kn
 static int collect_dir_recursive(const char *src_path, const char *dst_path,
                                  CopyTask *tasks, int *task_count, int max_tasks,
                                  uint64_t *total_bytes_out) {
+    if (ntfsro_is_path(src_path)) {
+        NtfsRoDirEnt *ents = (NtfsRoDirEnt *)malloc(512U * sizeof(NtfsRoDirEnt));
+        if (!ents) return -1;
+        int n = ntfsro_list_dir(src_path, ents, 512);
+        for (int i = 0; i < n && *task_count < max_tasks; i++) {
+            char cs[MAX_PATH_LEN], cd[MAX_PATH_LEN];
+            join_path(src_path, ents[i].name, cs, sizeof(cs));
+            join_path(dst_path, ents[i].name, cd, sizeof(cd));
+            if (ents[i].is_dir) {
+                collect_dir_recursive(cs, cd, tasks, task_count, max_tasks, total_bytes_out);
+            } else {
+                uint64_t fsz = ents[i].size;
+                if (fsz == 0) ntfsro_stat(cs, NULL, &fsz);
+                add_file_task(cs, cd, fsz, tasks, task_count, max_tasks, total_bytes_out);
+            }
+        }
+        free(ents);
+        return 0;
+    }
 #ifdef USE_EXFAT
     if (fs_is_exfat_path(src_path)) {
         char fsrc[MAX_PATH_LEN];
@@ -1250,7 +1311,9 @@ int fs_collect_copy_tasks(const char *src_path, const char *dst_path,
 typedef struct {
     int use_ntfs;
     int use_exfat;
+    int use_ntfsro;
     int fd;
+    NtfsRoFile *ro;
 #ifdef USE_EXFAT
     FIL *ff;
 #endif
@@ -1259,6 +1322,12 @@ typedef struct {
 static int df_open_read(DirectFile *df, const char *path) {
     memset(df, 0, sizeof(*df));
     df->fd = -1;
+    if (ntfsro_is_path(path)) {
+        df->ro = ntfsro_open(path);
+        if (!df->ro) return -1;
+        df->use_ntfsro = 1;
+        return 0;
+    }
 #ifdef USE_EXFAT
     if (fs_is_exfat_path(path)) {
         char fpath[MAX_PATH_LEN];
@@ -1332,6 +1401,9 @@ static int df_open_write(DirectFile *df, const char *path) {
 }
 
 static ssize_t df_read(DirectFile *df, void *buf, size_t len) {
+    if (df->use_ntfsro && df->ro) {
+        return (ssize_t)ntfsro_read(df->ro, buf, len);
+    }
 #ifdef USE_EXFAT
     if (df->use_exfat && df->ff) {
         UINT br = 0;
@@ -1382,6 +1454,12 @@ static int df_write_all(DirectFile *df, const uint8_t *buf, size_t len) {
 }
 
 static void df_close(DirectFile *df) {
+    if (df->use_ntfsro && df->ro) {
+        ntfsro_close(df->ro);
+        df->ro = NULL;
+        df->use_ntfsro = 0;
+        return;
+    }
 #ifdef USE_EXFAT
     if (df->use_exfat && df->ff) {
         f_close(df->ff);
@@ -2269,6 +2347,10 @@ int fs_get_disk_space(const char *path, uint64_t *total_out, uint64_t *free_out)
     if (total_out) *total_out = 0;
     if (free_out)  *free_out  = 0;
     if (!path || !path[0]) return -1;
+
+    if (ntfsro_is_path(path)) {
+        return ntfsro_get_space(path, total_out, free_out);
+    }
 
 #ifdef USE_EXFAT
     if (fs_is_exfat_path(path)) {

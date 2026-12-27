@@ -1,5 +1,6 @@
 #include "gfx.h"
 #include "fs_ops.h"
+#include "ps3_ntfs_ro.h"
 #include "save_resign.h"
 #include "hdd_health.h"
 #include "pkg_install.h"
@@ -603,10 +604,12 @@ static void add_device(const char *label, const char *tag, const char *path, int
 static void rebuild_devices(int rescan_ntfs) {
     if (rescan_ntfs) {
         g_ejected_fat32_mask = 0;
-        /* Lepas mount lama, lalu mount NTFS lebih dulu (murni seperti v5.0), baru probe exFAT jika ada port lain */
+        /* Mount NTFS (libntfs_ext) dulu, lalu exFAT, lalu fallback NTFS Read-Only natif ala mmCM jika ada yg terlewat */
         fs_exfat_unmount_all();
+        ntfsro_unmount_all();
         fs_ntfs_mount_all();
         fs_exfat_mount_all();
+        ntfsro_mount_all();
     }
     g_dev_count = 0;
     g_usb_mask = probe_usb_mask();
@@ -631,6 +634,16 @@ static void rebuild_devices(int rescan_ntfs) {
         snprintf(lbl, sizeof(lbl), "USB %s", nm);
         snprintf(pth, sizeof(pth), "%s:/", nm);
         add_device(lbl, "exFAT", pth, ICON_USB);
+    }
+
+    int rc_ro = ntfsro_get_count();
+    for (int i = 0; i < rc_ro; i++) {
+        const char *nm = ntfsro_get_name(i);
+        if (!nm) continue;
+        char lbl[48], pth[64];
+        snprintf(lbl, sizeof(lbl), "USB NTFS %d", i);
+        snprintf(pth, sizeof(pth), "%s:/", nm);
+        add_device(lbl, "NTFS RO", pth, ICON_USB);
     }
 
     for (int u = 0; u < 8; u++) {
@@ -709,7 +722,7 @@ static void draw_main_ui(void) {
     int right_edge = SCREEN_W - PAD_X;
     gfx_text_right(right_edge, PAD_Y + 25, clk, 26.0f, COL_WHITE, 1);
     gfx_rounded_rect(right_edge - 178, PAD_Y + 2, 82, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
-    gfx_text_center(right_edge - 137, PAD_Y + 21, "v7.1.7", 13.5f, COL_WHITE, 1);
+    gfx_text_center(right_edge - 137, PAD_Y + 21, "v7.2.0", 13.5f, COL_WHITE, 1);
 
     /* Baris 1 Header (realtime): CPU, RSX, FAN %, Play Time, Total Nyala & Mati Paksa */
     uint32_t up_sec = (g_start_ms > 0) ? (uint32_t)((now_ms() - g_start_ms) / 1000ULL) : 0;
@@ -762,7 +775,7 @@ static void draw_main_ui(void) {
                  s_ufree, s_ram, fw_mode);
     } else {
         snprintf(sub_r, sizeof(sub_r), "RAM: %s | %s | NTFS: %d",
-                 s_ram, fw_mode, fs_get_ntfs_count());
+                 s_ram, fw_mode, (fs_get_ntfs_count() + ntfsro_get_count()));
     }
 
     /* Pill Kesehatan HDD Internal Realtime di Header (sebelah kiri baris info storage) */
@@ -841,7 +854,7 @@ static void draw_main_ui(void) {
     /* Fallback otomatis bila teks kanan terlalu panjang agar pill HDD INTERNAL tidak pernah hilang */
     if (hp_x < 280) {
         if (on_usb && g_cur_dev_free > 0) snprintf(sub_r, sizeof(sub_r), "Sisa USB: %s | %s", s_ufree, fw_mode);
-        else                              snprintf(sub_r, sizeof(sub_r), "%s | NTFS: %d", fw_mode, fs_get_ntfs_count());
+        else                              snprintf(sub_r, sizeof(sub_r), "%s | NTFS: %d", fw_mode, (fs_get_ntfs_count() + ntfsro_get_count()));
         sub_w = gfx_text_width(sub_r, 11.5f, 0);
         up_x  = right_edge - sub_w - 8 - up_w;
         cap_x = up_x - 8 - cap_w;
@@ -1877,13 +1890,17 @@ static void do_refresh_devices(void) {
     show_busy_modal("Scanning Devices...", "Mendeteksi HDD USB, NTFS & exFAT/GPT...", "Mohon tunggu 1-2 detik...", -1);
     rebuild_devices(1);
     refresh_usb_header_status();
-    if (fs_get_ntfs_count() == 0 && fs_get_exfat_count() == 0) {
+    int tot_ntfs = fs_get_ntfs_count() + ntfsro_get_count();
+    if (tot_ntfs == 0 && fs_get_exfat_count() == 0) {
         char diag[96];
         fs_get_usb_diag(diag, sizeof(diag));
         snprintf(g_toast, sizeof(g_toast), "NTFS: 0, exFAT: 0 | %s", diag);
+    } else if (ntfsro_get_count() > 0) {
+        snprintf(g_toast, sizeof(g_toast), "Devices diperbarui! NTFS: %d (RO), exFAT: %d.",
+                 tot_ntfs, fs_get_exfat_count());
     } else {
         snprintf(g_toast, sizeof(g_toast), "Devices diperbarui! NTFS: %d, exFAT: %d.",
-                 fs_get_ntfs_count(), fs_get_exfat_count());
+                 tot_ntfs, fs_get_exfat_count());
     }
     if (!fs_path_exists(g_cur_path) && g_dev_count > 0) {
         strncpy(g_cur_path, g_devices[0].path, sizeof(g_cur_path) - 1);
@@ -2675,6 +2692,7 @@ static void trigger_rebuild_database(void) {
     show_busy_modal("Rebuild Database...", "Melepas USB aman & menyiapkan Rebuild Database", "PS3 akan restart otomatis...", 100);
     fs_ntfs_unmount_all();
     fs_exfat_unmount_all();
+    ntfsro_unmount_all();
     fs_mkdir_p("/dev_hdd0/mms");
 #ifdef __lv2ppu__
     s32 fd = -1;
@@ -2756,6 +2774,19 @@ static void build_usb_pick_list(int mode) {
         fs_get_disk_space(it->path, NULL, &it->free_bytes);
     }
 
+    int rco = ntfsro_get_count();
+    for (int i = 0; i < rco && g_usb_pick_count < MAX_DEVICES; i++) {
+        const char *nm = ntfsro_get_name(i);
+        if (!nm) continue;
+        UsbPickItem *it = &g_usb_pick[g_usb_pick_count++];
+        memset(it, 0, sizeof(*it));
+        snprintf(it->label, sizeof(it->label), "USB NTFS %d", i);
+        snprintf(it->tag, sizeof(it->tag), "NTFS RO");
+        snprintf(it->path, sizeof(it->path), "%s:/", nm);
+        snprintf(it->mount_name, sizeof(it->mount_name), "%s", nm);
+        fs_get_disk_space(it->path, NULL, &it->free_bytes);
+    }
+
     uint32_t mask = probe_usb_mask();
     for (int u = 0; u < 8 && g_usb_pick_count < MAX_DEVICES; u++) {
         if ((mask & (1U << u)) && !(g_ejected_fat32_mask & (1U << u))) {
@@ -2831,6 +2862,8 @@ static void execute_usb_eject_item(const UsbPickItem *it) {
         if (slot >= 0) g_ejected_fat32_mask |= (1U << slot);
     } else if (strncasecmp(it->mount_name, "exfat", 5) == 0) {
         fs_exfat_unmount_one(it->mount_name);
+    } else if (strncasecmp(it->mount_name, "ntfsro", 6) == 0) {
+        ntfsro_unmount_one(it->mount_name);
     } else {
         fs_ntfs_unmount_one(it->mount_name);
     }
@@ -3406,6 +3439,7 @@ int main(int argc, char *argv[]) {
 
     fs_ntfs_unmount_all();
     fs_exfat_unmount_all();
+    ntfsro_unmount_all();
     gfx_shutdown();
     ioPadEnd();
     return 0;
