@@ -1,0 +1,1361 @@
+#include "ps3_ntfs_ro.h"
+#include "pkg_install.h"
+#include "mbedtls/sha1.h"
+#include <ctype.h>
+#include <fcntl.h>
+#include <malloc.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#ifdef __lv2ppu__
+#include <sys/file.h>
+#include <lv2/sysfs.h>
+#include <sys/thread.h>
+#include <sys/event_queue.h>
+#endif
+
+#ifdef USE_NTFS
+#include "ntfs.h"
+#endif
+#ifdef USE_EXFAT
+#include "fatfs/ff.h"
+#endif
+
+/* =========================================================================
+ * Endian-Safe Big-Endian Readers / Writers
+ * ========================================================================= */
+static inline uint16_t rd_be16(const uint8_t *p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+static inline uint32_t rd_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8)  |  (uint32_t)p[3];
+}
+static inline uint64_t rd_be64(const uint8_t *p) {
+    return ((uint64_t)rd_be32(p) << 32) | (uint64_t)rd_be32(p + 4);
+}
+static inline void wr_be16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)(v);
+}
+static inline void wr_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)(v);
+}
+static inline void wr_be64(uint8_t *p, uint64_t v) {
+    wr_be32(p, (uint32_t)(v >> 32));
+    wr_be32(p + 4, (uint32_t)(v & 0xFFFFFFFFULL));
+}
+
+static double pkg_now_sec(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (double)tv.tv_sec + ((double)tv.tv_usec / 1e6);
+}
+
+/* =========================================================================
+ * Fast T-Table AES-128 Encryption (for Retail PS3 PKG AES-128-CTR at 60+ MB/s)
+ * ========================================================================= */
+static const uint8_t AES_SBOX[256] = {
+    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16
+};
+
+static const uint8_t PS3_RETAIL_PKG_KEY[16] = {
+    0x2E,0x7B,0x71,0xD7,0xC9,0xC9,0xA1,0x4E,
+    0xA3,0x22,0x1F,0x18,0x88,0x28,0xB8,0xF8
+};
+
+static uint32_t g_Te0[256], g_Te1[256], g_Te2[256], g_Te3[256];
+static uint32_t g_retail_rk[44];
+static int      g_aes_ready = 0;
+
+static inline uint8_t gf_xtime(uint8_t x) {
+    return (uint8_t)((x << 1) ^ ((x & 0x80) ? 0x1B : 0));
+}
+
+static void fast_aes_init_retail(void) {
+    if (g_aes_ready) return;
+    for (int i = 0; i < 256; i++) {
+        uint8_t s  = AES_SBOX[i];
+        uint8_t s2 = gf_xtime(s);
+        uint8_t s3 = (uint8_t)(s2 ^ s);
+        uint32_t v = ((uint32_t)s2 << 24) | ((uint32_t)s << 16) | ((uint32_t)s << 8) | (uint32_t)s3;
+        g_Te0[i] = v;
+        g_Te1[i] = (v >> 8)  | (v << 24);
+        g_Te2[i] = (v >> 16) | (v << 16);
+        g_Te3[i] = (v >> 24) | (v << 8);
+    }
+    static const uint32_t rcon[10] = {
+        0x01000000U,0x02000000U,0x04000000U,0x08000000U,0x10000000U,
+        0x20000000U,0x40000000U,0x80000000U,0x1B000000U,0x36000000U
+    };
+    for (int i = 0; i < 4; i++) g_retail_rk[i] = rd_be32(PS3_RETAIL_PKG_KEY + i * 4);
+    for (int i = 0; i < 10; i++) {
+        uint32_t t = g_retail_rk[i * 4 + 3];
+        t = ((uint32_t)AES_SBOX[(t >> 16) & 0xFF] << 24) |
+            ((uint32_t)AES_SBOX[(t >> 8)  & 0xFF] << 16) |
+            ((uint32_t)AES_SBOX[ t        & 0xFF] << 8)  |
+            ((uint32_t)AES_SBOX[(t >> 24) & 0xFF]);
+        t ^= rcon[i];
+        g_retail_rk[i * 4 + 4] = g_retail_rk[i * 4 + 0] ^ t;
+        g_retail_rk[i * 4 + 5] = g_retail_rk[i * 4 + 1] ^ g_retail_rk[i * 4 + 4];
+        g_retail_rk[i * 4 + 6] = g_retail_rk[i * 4 + 2] ^ g_retail_rk[i * 4 + 5];
+        g_retail_rk[i * 4 + 7] = g_retail_rk[i * 4 + 3] ^ g_retail_rk[i * 4 + 6];
+    }
+    g_aes_ready = 1;
+}
+
+static inline void fast_aes128_encrypt_block(const uint8_t in[16], uint8_t out[16]) {
+    const uint32_t *rk = g_retail_rk;
+    uint32_t s0 = rd_be32(in + 0)  ^ rk[0];
+    uint32_t s1 = rd_be32(in + 4)  ^ rk[1];
+    uint32_t s2 = rd_be32(in + 8)  ^ rk[2];
+    uint32_t s3 = rd_be32(in + 12) ^ rk[3];
+    uint32_t t0, t1, t2, t3;
+
+    for (int r = 1; r < 10; r++) {
+        const uint32_t *rrk = rk + r * 4;
+        t0 = g_Te0[(s0 >> 24) & 0xFF] ^ g_Te1[(s1 >> 16) & 0xFF] ^ g_Te2[(s2 >> 8) & 0xFF] ^ g_Te3[s3 & 0xFF] ^ rrk[0];
+        t1 = g_Te0[(s1 >> 24) & 0xFF] ^ g_Te1[(s2 >> 16) & 0xFF] ^ g_Te2[(s3 >> 8) & 0xFF] ^ g_Te3[s0 & 0xFF] ^ rrk[1];
+        t2 = g_Te0[(s2 >> 24) & 0xFF] ^ g_Te1[(s3 >> 16) & 0xFF] ^ g_Te2[(s0 >> 8) & 0xFF] ^ g_Te3[s1 & 0xFF] ^ rrk[2];
+        t3 = g_Te0[(s3 >> 24) & 0xFF] ^ g_Te1[(s0 >> 16) & 0xFF] ^ g_Te2[(s1 >> 8) & 0xFF] ^ g_Te3[s2 & 0xFF] ^ rrk[3];
+        s0 = t0; s1 = t1; s2 = t2; s3 = t3;
+    }
+    const uint32_t *lrk = rk + 40;
+    t0 = (((uint32_t)AES_SBOX[(s0 >> 24) & 0xFF] << 24) | ((uint32_t)AES_SBOX[(s1 >> 16) & 0xFF] << 16) |
+          ((uint32_t)AES_SBOX[(s2 >> 8)  & 0xFF] << 8)  |  (uint32_t)AES_SBOX[ s3        & 0xFF]) ^ lrk[0];
+    t1 = (((uint32_t)AES_SBOX[(s1 >> 24) & 0xFF] << 24) | ((uint32_t)AES_SBOX[(s2 >> 16) & 0xFF] << 16) |
+          ((uint32_t)AES_SBOX[(s3 >> 8)  & 0xFF] << 8)  |  (uint32_t)AES_SBOX[ s0        & 0xFF]) ^ lrk[1];
+    t2 = (((uint32_t)AES_SBOX[(s2 >> 24) & 0xFF] << 24) | ((uint32_t)AES_SBOX[(s3 >> 16) & 0xFF] << 16) |
+          ((uint32_t)AES_SBOX[(s0 >> 8)  & 0xFF] << 8)  |  (uint32_t)AES_SBOX[ s1        & 0xFF]) ^ lrk[2];
+    t3 = (((uint32_t)AES_SBOX[(s3 >> 24) & 0xFF] << 24) | ((uint32_t)AES_SBOX[(s0 >> 16) & 0xFF] << 16) |
+          ((uint32_t)AES_SBOX[(s1 >> 8)  & 0xFF] << 8)  |  (uint32_t)AES_SBOX[ s2        & 0xFF]) ^ lrk[3];
+    wr_be32(out + 0,  t0);
+    wr_be32(out + 4,  t1);
+    wr_be32(out + 8,  t2);
+    wr_be32(out + 12, t3);
+}
+
+/* =========================================================================
+ * Ultra-Fast Precomputed SHA-1 CTR untuk Debug PKG (3x-4x lebih cepat dari mbedtls)
+ * Precompute ronde 0..13 (W[0..13] konstan) + seluruh W_pad[0..79] blok padding!
+ * ========================================================================= */
+static inline uint32_t sha1_rol32(uint32_t x, unsigned n) {
+    return (x << n) | (x >> (32U - n));
+}
+
+static uint32_t g_sha1_pad_w[80];
+static int      g_sha1_pad_ready = 0;
+
+static void fast_sha1_pad_init(void) {
+    if (g_sha1_pad_ready) return;
+    memset(g_sha1_pad_w, 0, sizeof(g_sha1_pad_w));
+    g_sha1_pad_w[0]  = 0x80000000U;
+    g_sha1_pad_w[15] = 512U; /* 64 bytes = 512 bits */
+    for (int i = 16; i < 80; i++) {
+        g_sha1_pad_w[i] = sha1_rol32(
+            g_sha1_pad_w[i - 3] ^ g_sha1_pad_w[i - 8] ^ g_sha1_pad_w[i - 14] ^ g_sha1_pad_w[i - 16], 1);
+    }
+    g_sha1_pad_ready = 1;
+}
+
+/* =========================================================================
+ * PS3 PKG Cipher Context (Retail AES-128-CTR & Ultra-Fast Debug SHA-1 CTR)
+ * ========================================================================= */
+typedef struct {
+    int      is_retail;
+    uint8_t  iv[16];          /* Retail: klicensee/RIV; Debug: digest */
+    uint32_t dbg_w[14];       /* Debug W[0..13] konstan */
+    uint32_t pre_a, pre_b, pre_c, pre_d, pre_e; /* State SHA-1 setelah ronde 0..13 */
+} PkgCipher;
+
+static void pkg_cipher_init(PkgCipher *c, int is_retail, const uint8_t digest[16], const uint8_t riv[16]) {
+    memset(c, 0, sizeof(*c));
+    c->is_retail = is_retail;
+    if (is_retail) {
+        fast_aes_init_retail();
+        memcpy(c->iv, riv, 16);
+    } else {
+        fast_sha1_pad_init();
+        memcpy(c->iv, digest, 16);
+        uint32_t d0 = rd_be32(digest + 0);
+        uint32_t d1 = rd_be32(digest + 4);
+        uint32_t d2 = rd_be32(digest + 8);
+        uint32_t d3 = rd_be32(digest + 12);
+        c->dbg_w[0] = d0; c->dbg_w[1] = d1;
+        c->dbg_w[2] = d0; c->dbg_w[3] = d1;
+        c->dbg_w[4] = d2; c->dbg_w[5] = d3;
+        c->dbg_w[6] = d2; c->dbg_w[7] = d3;
+        /* dbg_w[8..13] stay 0 */
+
+        /* Precompute ronde 0..13 SEKALI saja per PKG! */
+        uint32_t a = 0x67452301U;
+        uint32_t b = 0xEFCDAB89U;
+        uint32_t cc = 0x98BADCFEU;
+        uint32_t d = 0x10325476U;
+        uint32_t e = 0xC3D2E1F0U;
+        for (int i = 0; i < 14; i++) {
+            uint32_t t = sha1_rol32(a, 5) + ((b & cc) | ((~b) & d)) + e + 0x5A827999U + c->dbg_w[i];
+            e = d; d = cc; cc = sha1_rol32(b, 30); b = a; a = t;
+        }
+        c->pre_a = a; c->pre_b = b; c->pre_c = cc; c->pre_d = d; c->pre_e = e;
+    }
+}
+
+static inline void fast_sha1_dbg_block(const PkgCipher *c, uint64_t blk, uint32_t out4[4]) {
+    uint32_t w[80];
+    w[0]  = c->dbg_w[0];  w[1]  = c->dbg_w[1];  w[2]  = c->dbg_w[2];  w[3]  = c->dbg_w[3];
+    w[4]  = c->dbg_w[4];  w[5]  = c->dbg_w[5];  w[6]  = c->dbg_w[6];  w[7]  = c->dbg_w[7];
+    w[8]  = 0; w[9] = 0; w[10] = 0; w[11] = 0; w[12] = 0; w[13] = 0;
+    w[14] = (uint32_t)(blk >> 32);
+    w[15] = (uint32_t)(blk & 0xFFFFFFFFU);
+
+    for (int i = 16; i < 80; i++) {
+        w[i] = sha1_rol32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    }
+
+    uint32_t a = c->pre_a, b = c->pre_b, cc = c->pre_c, d = c->pre_d, e = c->pre_e;
+    for (int i = 14; i < 20; i++) {
+        uint32_t t = sha1_rol32(a, 5) + ((b & cc) | ((~b) & d)) + e + 0x5A827999U + w[i];
+        e = d; d = cc; cc = sha1_rol32(b, 30); b = a; a = t;
+    }
+    for (int i = 20; i < 40; i++) {
+        uint32_t t = sha1_rol32(a, 5) + (b ^ cc ^ d) + e + 0x6ED9EBA1U + w[i];
+        e = d; d = cc; cc = sha1_rol32(b, 30); b = a; a = t;
+    }
+    for (int i = 40; i < 60; i++) {
+        uint32_t t = sha1_rol32(a, 5) + ((b & cc) | (b & d) | (cc & d)) + e + 0x8F1BBCDCU + w[i];
+        e = d; d = cc; cc = sha1_rol32(b, 30); b = a; a = t;
+    }
+    for (int i = 60; i < 80; i++) {
+        uint32_t t = sha1_rol32(a, 5) + (b ^ cc ^ d) + e + 0xCA62C1D6U + w[i];
+        e = d; d = cc; cc = sha1_rol32(b, 30); b = a; a = t;
+    }
+
+    uint32_t h0 = 0x67452301U + a;
+    uint32_t h1 = 0xEFCDAB89U + b;
+    uint32_t h2 = 0x98BADCFEU + cc;
+    uint32_t h3 = 0x10325476U + d;
+    uint32_t h4 = 0xC3D2E1F0U + e;
+
+    /* Blok 2: padding konstan 64-byte menggunakan g_sha1_pad_w[0..79] tanpa ekspansi! */
+    const uint32_t *pw = g_sha1_pad_w;
+    a = h0; b = h1; cc = h2; d = h3; e = h4;
+    for (int i = 0; i < 20; i++) {
+        uint32_t t = sha1_rol32(a, 5) + ((b & cc) | ((~b) & d)) + e + 0x5A827999U + pw[i];
+        e = d; d = cc; cc = sha1_rol32(b, 30); b = a; a = t;
+    }
+    for (int i = 20; i < 40; i++) {
+        uint32_t t = sha1_rol32(a, 5) + (b ^ cc ^ d) + e + 0x6ED9EBA1U + pw[i];
+        e = d; d = cc; cc = sha1_rol32(b, 30); b = a; a = t;
+    }
+    for (int i = 40; i < 60; i++) {
+        uint32_t t = sha1_rol32(a, 5) + ((b & cc) | (b & d) | (cc & d)) + e + 0x8F1BBCDCU + pw[i];
+        e = d; d = cc; cc = sha1_rol32(b, 30); b = a; a = t;
+    }
+    for (int i = 60; i < 80; i++) {
+        uint32_t t = sha1_rol32(a, 5) + (b ^ cc ^ d) + e + 0xCA62C1D6U + pw[i];
+        e = d; d = cc; cc = sha1_rol32(b, 30); b = a; a = t;
+    }
+
+    out4[0] = h0 + a;
+    out4[1] = h1 + b;
+    out4[2] = h2 + cc;
+    out4[3] = h3 + d;
+}
+
+static inline void ctr128_add_u64(const uint8_t base[16], uint64_t add, uint8_t out[16]) {
+    uint64_t hi = rd_be64(base);
+    uint64_t lo = rd_be64(base + 8);
+    uint64_t nlo = lo + add;
+    if (nlo < lo) hi++;
+    wr_be64(out, hi);
+    wr_be64(out + 8, nlo);
+}
+
+/* Decrypt/encrypt buffer in-place at byte offset `rel_off` relative to PKG data_offset */
+static void pkg_cipher_xor(const PkgCipher *c, uint64_t rel_off, uint8_t *buf, size_t len) {
+    if (len == 0) return;
+    uint64_t blk = rel_off >> 4;
+    size_t   rem_in_blk = (size_t)(rel_off & 15ULL);
+    size_t   pos = 0;
+
+    if (c->is_retail) {
+        uint8_t ctr[16], ks[16];
+        ctr128_add_u64(c->iv, blk, ctr);
+        while (pos < len) {
+            fast_aes128_encrypt_block(ctr, ks);
+            size_t avail = 16 - rem_in_blk;
+            size_t take  = (len - pos < avail) ? (len - pos) : avail;
+            for (size_t k = 0; k < take; k++) buf[pos + k] ^= ks[rem_in_blk + k];
+            pos += take;
+            rem_in_blk = 0;
+            for (int b = 15; b >= 0; b--) {
+                if (++ctr[b] != 0) break;
+            }
+        }
+    } else {
+        uint32_t out4[4];
+        uint8_t  ks[16];
+        /* Fast path untuk blok 16-byte penuh */
+        if (rem_in_blk == 0) {
+            while (pos + 16U <= len) {
+                fast_sha1_dbg_block(c, blk, out4);
+                wr_be32(ks + 0,  out4[0]);
+                wr_be32(ks + 4,  out4[1]);
+                wr_be32(ks + 8,  out4[2]);
+                wr_be32(ks + 12, out4[3]);
+                uint64_t *b64 = (uint64_t *)(buf + pos);
+                const uint64_t *k64 = (const uint64_t *)ks;
+                b64[0] ^= k64[0];
+                b64[1] ^= k64[1];
+                pos += 16U;
+                blk++;
+            }
+        }
+        while (pos < len) {
+            fast_sha1_dbg_block(c, blk, out4);
+            wr_be32(ks + 0,  out4[0]);
+            wr_be32(ks + 4,  out4[1]);
+            wr_be32(ks + 8,  out4[2]);
+            wr_be32(ks + 12, out4[3]);
+            size_t avail = 16 - rem_in_blk;
+            size_t take  = (len - pos < avail) ? (len - pos) : avail;
+            for (size_t k = 0; k < take; k++) buf[pos + k] ^= ks[rem_in_blk + k];
+            pos += take;
+            rem_in_blk = 0;
+            blk++;
+        }
+    }
+}
+
+/* =========================================================================
+ * Direct File I/O (FAT32 USB + NTFS USB + HDD0 + Host POSIX)
+ * ========================================================================= */
+typedef struct {
+    int use_ntfs;
+    int use_exfat;
+    int use_ntfsro;
+    int fd;
+    NtfsRoFile *ro;
+#ifdef USE_EXFAT
+    FIL *ff;
+#endif
+} PkgFile;
+
+#ifdef USE_NTFS
+static int pkg_is_ntfs(const char *path) {
+    if (!path || ntfsro_is_path(path)) return 0;
+    const char *p = (path[0] == '/') ? (path + 1) : path;
+    return (strncasecmp(p, "ntfs", 4) == 0 || strncasecmp(p, "ext", 3) == 0) && strchr(p, ':') != NULL;
+}
+static void pkg_ntfs_norm(const char *in, char *out, size_t out_len) {
+    const char *p = (in[0] == '/') ? (in + 1) : in;
+    snprintf(out, out_len, "%s", p);
+}
+#endif
+
+static int pf_open_read(PkgFile *pf, const char *path) {
+    memset(pf, 0, sizeof(*pf));
+    pf->fd = -1;
+    if (ntfsro_is_path(path)) {
+        pf->ro = ntfsro_open(path);
+        if (!pf->ro) return -1;
+        pf->use_ntfsro = 1;
+        return 0;
+    }
+#ifdef USE_EXFAT
+    if (fs_is_exfat_path(path)) {
+        char fpath[MAX_PATH_LEN];
+        if (fs_exfat_resolve_path(path, fpath, sizeof(fpath)) != 0) return -1;
+        pf->ff = (FIL *)malloc(sizeof(FIL));
+        if (!pf->ff) return -1;
+        if (f_open(pf->ff, fpath, FA_READ) != FR_OK) {
+            free(pf->ff); pf->ff = NULL; return -1;
+        }
+        pf->use_exfat = 1;
+        return 0;
+    }
+#endif
+#ifdef USE_NTFS
+    if (pkg_is_ntfs(path)) {
+        char np[MAX_PATH_LEN]; pkg_ntfs_norm(path, np, sizeof(np));
+        pf->use_ntfs = 1;
+        pf->fd = ps3ntfs_open(np, O_RDONLY, 0);
+        return (pf->fd >= 0) ? 0 : -1;
+    }
+#endif
+#ifdef __lv2ppu__
+    s32 fd = -1;
+    if (sysLv2FsOpen(path, SYS_O_RDONLY, &fd, 0, NULL, 0) != 0) return -1;
+    pf->fd = (int)fd;
+    return 0;
+#else
+    pf->fd = open(path, O_RDONLY);
+    return (pf->fd >= 0) ? 0 : -1;
+#endif
+}
+
+static int pf_open_write(PkgFile *pf, const char *path) {
+    memset(pf, 0, sizeof(*pf));
+    pf->fd = -1;
+#ifdef USE_EXFAT
+    if (fs_is_exfat_path(path)) {
+        char fpath[MAX_PATH_LEN];
+        if (fs_exfat_resolve_path(path, fpath, sizeof(fpath)) != 0) return -1;
+        pf->ff = (FIL *)malloc(sizeof(FIL));
+        if (!pf->ff) return -1;
+        if (f_open(pf->ff, fpath, FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) {
+            free(pf->ff); pf->ff = NULL; return -1;
+        }
+        pf->use_exfat = 1;
+        return 0;
+    }
+#endif
+#ifdef USE_NTFS
+    if (pkg_is_ntfs(path)) {
+        char np[MAX_PATH_LEN]; pkg_ntfs_norm(path, np, sizeof(np));
+        pf->use_ntfs = 1;
+        pf->fd = ps3ntfs_open(np, O_WRONLY | O_CREAT | O_TRUNC, 0);
+        return (pf->fd >= 0) ? 0 : -1;
+    }
+#endif
+#ifdef __lv2ppu__
+    s32 fd = -1;
+    if (sysLv2FsOpen(path, SYS_O_WRONLY | SYS_O_CREAT | SYS_O_TRUNC, &fd, 0777, NULL, 0) != 0) return -1;
+    pf->fd = (int)fd;
+    return 0;
+#else
+    pf->fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    return (pf->fd >= 0) ? 0 : -1;
+#endif
+}
+
+static int pf_seek(PkgFile *pf, uint64_t offset) {
+    if (pf->use_ntfsro && pf->ro) {
+        return ntfsro_seek(pf->ro, offset);
+    }
+#ifdef USE_EXFAT
+    if (pf->use_exfat && pf->ff) {
+        return (f_lseek(pf->ff, (FSIZE_t)offset) == FR_OK) ? 0 : -1;
+    }
+#endif
+#ifdef USE_NTFS
+    if (pf->use_ntfs) {
+        return (ps3ntfs_seek64(pf->fd, (s64)offset, SEEK_SET) >= 0) ? 0 : -1;
+    }
+#endif
+#ifdef __lv2ppu__
+    u64 pos = 0;
+    return (sysLv2FsLSeek64((s32)pf->fd, (s64)offset, SEEK_SET, &pos) == 0) ? 0 : -1;
+#else
+    return (lseek(pf->fd, (off_t)offset, SEEK_SET) >= 0) ? 0 : -1;
+#endif
+}
+
+static ssize_t pf_read_exact(PkgFile *pf, uint8_t *buf, size_t len) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = 0;
+        if (pf->use_ntfsro && pf->ro) {
+            n = (ssize_t)ntfsro_read(pf->ro, buf + done, len - done);
+        } else
+#ifdef USE_EXFAT
+        if (pf->use_exfat && pf->ff) {
+            UINT br = 0;
+            if (f_read(pf->ff, buf + done, (UINT)(len - done), &br) != FR_OK) return -1;
+            n = (ssize_t)br;
+        } else
+#endif
+#ifdef USE_NTFS
+        if (pf->use_ntfs) n = ps3ntfs_read(pf->fd, (char *)(buf + done), len - done);
+        else
+#endif
+        {
+#ifdef __lv2ppu__
+            u64 nr = 0;
+            if (sysLv2FsRead((s32)pf->fd, buf + done, (u64)(len - done), &nr) != 0) return -1;
+            n = (ssize_t)nr;
+#else
+            n = read(pf->fd, buf + done, len - done);
+#endif
+        }
+        if (n <= 0) break;
+        done += (size_t)n;
+    }
+    return (ssize_t)done;
+}
+
+static int pf_write_all(PkgFile *pf, const uint8_t *buf, size_t len) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = 0;
+#ifdef USE_EXFAT
+        if (pf->use_exfat && pf->ff) {
+            UINT bw = 0;
+            if (f_write(pf->ff, buf + done, (UINT)(len - done), &bw) != FR_OK) return -1;
+            n = (ssize_t)bw;
+        } else
+#endif
+#ifdef USE_NTFS
+        if (pf->use_ntfs) n = ps3ntfs_write(pf->fd, (const char *)(buf + done), len - done);
+        else
+#endif
+        {
+#ifdef __lv2ppu__
+            u64 nw = 0;
+            if (sysLv2FsWrite((s32)pf->fd, buf + done, (u64)(len - done), &nw) != 0) return -1;
+            n = (ssize_t)nw;
+#else
+            n = write(pf->fd, buf + done, len - done);
+#endif
+        }
+        if (n <= 0) return -1;
+        done += (size_t)n;
+    }
+    return 0;
+}
+
+static void pf_close(PkgFile *pf) {
+    if (pf->use_ntfsro && pf->ro) {
+        ntfsro_close(pf->ro);
+        pf->ro = NULL;
+        pf->use_ntfsro = 0;
+        return;
+    }
+#ifdef USE_EXFAT
+    if (pf->use_exfat && pf->ff) {
+        f_close(pf->ff);
+        free(pf->ff);
+        pf->ff = NULL;
+        pf->use_exfat = 0;
+        return;
+    }
+#endif
+    if (pf->fd < 0) return;
+#ifdef USE_NTFS
+    if (pf->use_ntfs) { ps3ntfs_close(pf->fd); pf->fd = -1; return; }
+#endif
+#ifdef __lv2ppu__
+    sysLv2FsClose((s32)pf->fd);
+#else
+    close(pf->fd);
+#endif
+    pf->fd = -1;
+}
+
+/* =========================================================================
+ * Destination Path Resolver (handles normal game/TID and ../dev_hdd0/...)
+ * ========================================================================= */
+static void resolve_pkg_dest_path(const char *hdd_root, const char *title_id,
+                                  const char *raw_name, char *out, size_t out_len) {
+    /* Normalize backslashes and leading slashes */
+    char clean[256];
+    size_t j = 0;
+    for (size_t i = 0; raw_name[i] && j + 1 < sizeof(clean); i++) {
+        char c = (raw_name[i] == '\\') ? '/' : raw_name[i];
+        clean[j++] = c;
+    }
+    clean[j] = '\0';
+
+    /* Case 1: Path-traversal PKG targeting dev_hdd0 directly (e.g. "../dev_hdd0/PS3ISO/Game.iso.0") */
+    const char *p = clean;
+    while (strncmp(p, "../", 3) == 0 || strncmp(p, "./", 2) == 0 || *p == '/') {
+        if (strncmp(p, "../", 3) == 0) p += 3;
+        else if (strncmp(p, "./", 2) == 0) p += 2;
+        else p++;
+    }
+    if (strncasecmp(p, "dev_hdd0/", 9) == 0) {
+        const char *rel = p + 9;
+        size_t hl = strlen(hdd_root);
+        snprintf(out, out_len, (hl > 0 && hdd_root[hl - 1] == '/') ? "%s%s" : "%s/%s", hdd_root, rel);
+        return;
+    }
+
+    /* Case 2: Standard PKG relative to <hdd_root>/game/<title_id>/ with safe ".." collapsing */
+    const char *segs[32];
+    int seg_cnt = 0;
+    char tmp[MAX_PATH_LEN];
+    snprintf(tmp, sizeof(tmp), "game/%s/%s", title_id, clean);
+
+    char *tok = tmp;
+    while (*tok) {
+        while (*tok == '/') tok++;
+        if (!*tok) break;
+        char *end = tok;
+        while (*end && *end != '/') end++;
+        if (*end) *end++ = '\0';
+        if (strcmp(tok, ".") == 0) {
+            /* skip */
+        } else if (strcmp(tok, "..") == 0) {
+            if (seg_cnt > 0) seg_cnt--;
+        } else if (seg_cnt < 32) {
+            segs[seg_cnt++] = tok;
+        }
+        tok = end;
+    }
+
+    size_t hl = strlen(hdd_root);
+    size_t pos = (size_t)snprintf(out, out_len, "%s", hdd_root);
+    while (pos > 1 && out[pos - 1] == '/') out[--pos] = '\0';
+    for (int i = 0; i < seg_cnt && pos + 2 < out_len; i++) {
+        pos += (size_t)snprintf(out + pos, out_len - pos, "/%s", segs[i]);
+    }
+    (void)hl;
+}
+
+static void ensure_parent_dir(const char *file_path, char *last_dir, size_t last_len) {
+    char par[MAX_PATH_LEN];
+    snprintf(par, sizeof(par), "%s", file_path);
+    char *sl = strrchr(par, '/');
+    if (sl && sl != par) {
+        *sl = '\0';
+        if (strcmp(par, last_dir) != 0) {
+            fs_mkdir_p(par);
+            snprintf(last_dir, last_len, "%s", par);
+        }
+    }
+}
+
+/* =========================================================================
+ * Micro-PKG Builder (~2–35 KB Debug PKG for 1-second XMB icon registration)
+ * ========================================================================= */
+int pkg_build_micro_pkg(const char *content_id, const char *game_dir, const char *out_pkg_path) {
+    if (!content_id || !content_id[0] || !game_dir || !out_pkg_path) return -1;
+
+    char sfo_path[MAX_PATH_LEN], icon_path[MAX_PATH_LEN];
+    snprintf(sfo_path, sizeof(sfo_path), "%s/PARAM.SFO", game_dir);
+    snprintf(icon_path, sizeof(icon_path), "%s/ICON0.PNG", game_dir);
+
+    size_t sfo_len = 0, icon_len = 0;
+    unsigned char *sfo_buf = fs_read_small_file(sfo_path, 128 * 1024, &sfo_len);
+    if (!sfo_buf || sfo_len < 32) { free(sfo_buf); return -1; }
+    unsigned char *icon_buf = fs_read_small_file(icon_path, 200 * 1024, &icon_len);
+
+    int item_cnt = icon_buf ? 2 : 1;
+    const char *names[2] = { "PARAM.SFO", "ICON0.PNG" };
+    unsigned char *datas[2] = { sfo_buf, icon_buf };
+    size_t lens[2] = { sfo_len, icon_len };
+
+    /* Align each item to 16 bytes inside data section */
+    uint32_t table_sz = (uint32_t)item_cnt * 32U;
+    uint32_t cur_off = table_sz;
+    uint32_t name_off[2], name_sz[2], data_off[2];
+    for (int i = 0; i < item_cnt; i++) {
+        name_off[i] = cur_off;
+        name_sz[i]  = (uint32_t)strlen(names[i]);
+        cur_off = (cur_off + name_sz[i] + 15U) & ~15U;
+    }
+    for (int i = 0; i < item_cnt; i++) {
+        data_off[i] = cur_off;
+        cur_off = (cur_off + (uint32_t)lens[i] + 15U) & ~15U;
+    }
+    uint32_t enc_data_sz = cur_off;
+    uint32_t hdr_sz = 0xC0U;
+    uint32_t total_sz = hdr_sz + enc_data_sz + 0x60U;
+
+    uint8_t *pkg = (uint8_t *)calloc(1, total_sz);
+    if (!pkg) { free(sfo_buf); free(icon_buf); return -1; }
+
+    /* Populate PS3 Debug PKG Header (0x00..0xBF) */
+    pkg[0] = 0x7F; pkg[1] = 'P'; pkg[2] = 'K'; pkg[3] = 'G';
+    wr_be16(pkg + 0x04, 0x0000);       /* Debug revision */
+    wr_be16(pkg + 0x06, 0x0001);       /* PS3 type */
+    wr_be32(pkg + 0x08, 0x000000C0U);  /* metadata offset */
+    wr_be32(pkg + 0x0C, 0x00000000U);  /* metadata count */
+    wr_be32(pkg + 0x10, hdr_sz);       /* header size */
+    wr_be32(pkg + 0x14, (uint32_t)item_cnt);
+    wr_be64(pkg + 0x18, (uint64_t)total_sz);
+    wr_be64(pkg + 0x20, (uint64_t)hdr_sz);
+    wr_be64(pkg + 0x28, (uint64_t)enc_data_sz);
+    snprintf((char *)(pkg + 0x30), 37, "%.36s", content_id);
+
+    /* Populate plaintext data section (item table + names + file payloads) */
+    uint8_t *dsec = pkg + hdr_sz;
+    for (int i = 0; i < item_cnt; i++) {
+        uint8_t *ent = dsec + i * 32;
+        wr_be32(ent + 0x00, name_off[i]);
+        wr_be32(ent + 0x04, name_sz[i]);
+        wr_be64(ent + 0x08, (uint64_t)data_off[i]);
+        wr_be64(ent + 0x10, (uint64_t)lens[i]);
+        wr_be32(ent + 0x18, 0x00000003U); /* raw file */
+        memcpy(dsec + name_off[i], names[i], name_sz[i]);
+        memcpy(dsec + data_off[i], datas[i], lens[i]);
+    }
+
+    /* Deterministic digest seed at 0x60 (SHA-1 of content_id + sfo) */
+    uint8_t sha[20];
+    mbedtls_sha1_ret(sfo_buf, sfo_len, sha);
+    memcpy(pkg + 0x60, sha, 16);
+    memcpy(pkg + 0x70, sha, 16);
+
+    /* Encrypt data section with PS3 Debug SHA-1 CTR */
+    PkgCipher c;
+    pkg_cipher_init(&c, 0, pkg + 0x60, pkg + 0x70);
+    pkg_cipher_xor(&c, 0, dsec, enc_data_sz);
+
+    /* Trailing SHA-1 hash of PKG up to footer */
+    mbedtls_sha1_ret(pkg, hdr_sz + enc_data_sz, sha);
+    memcpy(pkg + hdr_sz + enc_data_sz, sha, 20);
+
+    char last_d[MAX_PATH_LEN] = "";
+    ensure_parent_dir(out_pkg_path, last_d, sizeof(last_d));
+
+    PkgFile pf;
+    int rc = -1;
+    if (pf_open_write(&pf, out_pkg_path) == 0) {
+        rc = pf_write_all(&pf, pkg, total_sz);
+        pf_close(&pf);
+    }
+
+    free(pkg);
+    free(sfo_buf);
+    free(icon_buf);
+    return rc;
+}
+
+/* =========================================================================
+ * Main Direct Streaming PKG Queue Installer
+ * ========================================================================= */
+typedef struct {
+    uint32_t name_off;
+    uint32_t name_sz;
+    uint64_t data_off;
+    uint64_t data_sz;
+    uint32_t type;
+} PkgItem;
+
+static int read_pkg_header_size(const char *path, uint64_t *data_sz_out) {
+    PkgFile pf;
+    if (pf_open_read(&pf, path) != 0) return -1;
+    uint8_t hdr[0xC0];
+    ssize_t nr = pf_read_exact(&pf, hdr, sizeof(hdr));
+    pf_close(&pf);
+    if (nr < (ssize_t)sizeof(hdr)) return -1;
+    if (hdr[0] != 0x7F || hdr[1] != 'P' || hdr[2] != 'K' || hdr[3] != 'G') return -1;
+    if (data_sz_out) *data_sz_out = rd_be64(hdr + 0x28);
+    return 0;
+}
+
+#define PKG_RING_SLOTS 4
+#define PKG_CHUNK_SIZE (1024 * 1024) /* 4 x 1 MB = 4 MB ring buffer: USB NTFS/FAT32 read + AES paralel dengan tulis HDD0 */
+
+#ifdef __lv2ppu__
+#define PKG_WR_CMD_WRITE 1ULL
+#define PKG_WR_CMD_EXIT  2ULL
+
+typedef struct {
+    PkgFile           *volatile f_out;
+    uint8_t           *buf[PKG_RING_SLOTS];
+    sys_event_queue_t  q_write;
+    sys_event_port_t   p_write;
+    sys_event_queue_t  q_free;
+    sys_event_port_t   p_free;
+    volatile int       err;
+} PkgAsyncWriteCtx;
+
+/* =========================================================================
+ * Helper Thread Dekripsi Paralel (Memanfaatkan SMT 2-Thread Cell PPU!)
+ * Membelah buffer >= 64KB menjadi 2 bagian agar 2 hardware thread PPU mendekripsi paralel.
+ * ========================================================================= */
+typedef struct {
+    sys_event_queue_t q_req;
+    sys_event_queue_t q_done;
+    sys_event_port_t  p_req;
+    sys_event_port_t  p_done;
+    const PkgCipher  *cipher;
+    uint64_t          rel_off;
+    uint8_t          *buf;
+    size_t            len;
+    int               ready;
+} PkgCryptoWorker;
+
+static void pkg_crypto_thread(void *arg) {
+    PkgCryptoWorker *cw = (PkgCryptoWorker *)arg;
+    sys_event_t ev;
+    while (1) {
+        if (sysEventQueueReceive(cw->q_req, &ev, 0) != 0) break;
+        if (ev.data_1 == 0) break; /* Quit */
+        pkg_cipher_xor(cw->cipher, cw->rel_off, cw->buf, cw->len);
+        sysEventPortSend(cw->p_done, 1, 0, 0);
+    }
+    sysThreadExit(0);
+}
+
+static void pkg_cipher_xor_mt(PkgCryptoWorker *cw, const PkgCipher *c, uint64_t rel_off, uint8_t *buf, size_t len) {
+    if (!cw || !cw->ready || len < (64U * 1024U)) {
+        pkg_cipher_xor(c, rel_off, buf, len);
+        return;
+    }
+    size_t half = (len >> 1) & ~(size_t)15U;
+    cw->cipher  = c;
+    cw->rel_off = rel_off + (uint64_t)half;
+    cw->buf     = buf + half;
+    cw->len     = len - half;
+    __sync_synchronize();
+    sysEventPortSend(cw->p_req, 1, 0, 0);
+    pkg_cipher_xor(c, rel_off, buf, half);
+    sys_event_t dev;
+    sysEventQueueReceive(cw->q_done, &dev, 0);
+}
+
+static void pkg_writer_thread(void *arg) {
+    PkgAsyncWriteCtx *ctx = (PkgAsyncWriteCtx *)arg;
+    sys_event_t ev;
+    for (;;) {
+        if (sysEventQueueReceive(ctx->q_write, &ev, 0) != 0) break;
+        if (ev.data_1 == PKG_WR_CMD_EXIT) break;
+        if (ev.data_1 == PKG_WR_CMD_WRITE) {
+            int slot = (int)ev.data_2;
+            size_t len = (size_t)ev.data_3;
+            if (!ctx->err && ctx->f_out && len > 0) {
+                if (pf_write_all(ctx->f_out, ctx->buf[slot], len) != 0) {
+                    ctx->err = -4;
+                }
+            }
+            sysEventPortSend(ctx->p_free, (u64)slot, 0, 0);
+        }
+    }
+    sysThreadExit(0);
+}
+#endif
+
+int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
+                             const char pkg_names[][256],
+                             int pkg_count,
+                             const char *hdd_root,
+                             PkgProgressCallback on_progress,
+                             PkgCancelCallback check_cancel,
+                             void *userdata,
+                             PkgInstallSummary *summary_out) {
+    if (!pkg_paths || !pkg_names || pkg_count <= 0 || !hdd_root) return -1;
+    if (pkg_count > MAX_PKG_QUEUE) pkg_count = MAX_PKG_QUEUE;
+    if (summary_out) memset(summary_out, 0, sizeof(*summary_out));
+
+    /* Pre-scan total data bytes across all PKGs for accurate queue progress & ETA */
+    uint64_t pkg_sizes[MAX_PKG_QUEUE];
+    uint64_t queue_total = 0;
+    for (int i = 0; i < pkg_count; i++) {
+        pkg_sizes[i] = 0;
+        if (read_pkg_header_size(pkg_paths[i], &pkg_sizes[i]) == 0) {
+            queue_total += pkg_sizes[i];
+        }
+    }
+
+    size_t buf_sz = PKG_CHUNK_SIZE;
+    uint8_t *ring[PKG_RING_SLOTS] = { NULL, NULL, NULL, NULL };
+    int ring_ok = 1;
+    for (int r = 0; r < PKG_RING_SLOTS; r++) {
+        ring[r] = (uint8_t *)memalign(64, buf_sz);
+        if (!ring[r]) { ring_ok = 0; break; }
+    }
+    if (!ring_ok) {
+        for (int r = 0; r < PKG_RING_SLOTS; r++) { free(ring[r]); ring[r] = NULL; }
+        buf_sz = 256 * 1024;
+        ring[0] = (uint8_t *)memalign(64, buf_sz);
+        if (!ring[0]) return -1;
+    }
+    uint8_t *io_buf = ring[0];
+
+#ifdef __lv2ppu__
+    PkgAsyncWriteCtx wctx;
+    memset(&wctx, 0, sizeof(wctx));
+    sys_ppu_thread_t wtid = 0;
+    PkgCryptoWorker cwork;
+    memset(&cwork, 0, sizeof(cwork));
+    sys_ppu_thread_t cthr = 0;
+    {
+        sys_event_queue_attr_t cattr_r = { SYS_EVENT_QUEUE_FIFO, SYS_EVENT_QUEUE_PPU, "PkgCrR" };
+        sys_event_queue_attr_t cattr_d = { SYS_EVENT_QUEUE_FIFO, SYS_EVENT_QUEUE_PPU, "PkgCrD" };
+        if (sysEventQueueCreate(&cwork.q_req,  &cattr_r, SYS_EVENT_QUEUE_KEY_LOCAL, 4) == 0 &&
+            sysEventQueueCreate(&cwork.q_done, &cattr_d, SYS_EVENT_QUEUE_KEY_LOCAL, 4) == 0 &&
+            sysEventPortCreate(&cwork.p_req,  SYS_EVENT_PORT_LOCAL, SYS_EVENT_PORT_NO_NAME) == 0 &&
+            sysEventPortCreate(&cwork.p_done, SYS_EVENT_PORT_LOCAL, SYS_EVENT_PORT_NO_NAME) == 0 &&
+            sysEventPortConnectLocal(cwork.p_req,  cwork.q_req)  == 0 &&
+            sysEventPortConnectLocal(cwork.p_done, cwork.q_done) == 0 &&
+            sysThreadCreate(&cthr, pkg_crypto_thread, &cwork, 950, 0x10000, THREAD_JOINABLE, "pkg_cry") == 0) {
+            cwork.ready = 1;
+        }
+    }
+    int async_ready = 0;
+    if (ring_ok) {
+        for (int r = 0; r < PKG_RING_SLOTS; r++) wctx.buf[r] = ring[r];
+        sys_event_queue_attr_t qattr_w = { SYS_EVENT_QUEUE_FIFO, SYS_EVENT_QUEUE_PPU, "PkgWrQ" };
+        sys_event_queue_attr_t qattr_f = { SYS_EVENT_QUEUE_FIFO, SYS_EVENT_QUEUE_PPU, "PkgFrQ" };
+        if (sysEventQueueCreate(&wctx.q_write, &qattr_w, SYS_EVENT_QUEUE_KEY_LOCAL, PKG_RING_SLOTS + 4) == 0) {
+            if (sysEventQueueCreate(&wctx.q_free, &qattr_f, SYS_EVENT_QUEUE_KEY_LOCAL, PKG_RING_SLOTS + 4) == 0) {
+                if (sysEventPortCreate(&wctx.p_write, SYS_EVENT_PORT_LOCAL, SYS_EVENT_PORT_NO_NAME) == 0 &&
+                    sysEventPortCreate(&wctx.p_free,  SYS_EVENT_PORT_LOCAL, SYS_EVENT_PORT_NO_NAME) == 0 &&
+                    sysEventPortConnectLocal(wctx.p_write, wctx.q_write) == 0 &&
+                    sysEventPortConnectLocal(wctx.p_free,  wctx.q_free)  == 0 &&
+                    sysThreadCreate(&wtid, pkg_writer_thread, &wctx, 992, 256 * 1024, THREAD_JOINABLE, "nasiva_pkw") == 0) {
+                    for (int r = 0; r < PKG_RING_SLOTS; r++) {
+                        sysEventPortSend(wctx.p_free, (u64)r, 0, 0);
+                    }
+                    async_ready = 1;
+                } else {
+                    sysEventPortDestroy(wctx.p_write);
+                    sysEventPortDestroy(wctx.p_free);
+                    sysEventQueueDestroy(wctx.q_free, 0);
+                    sysEventQueueDestroy(wctx.q_write, 0);
+                }
+            } else {
+                sysEventQueueDestroy(wctx.q_write, 0);
+            }
+        }
+    }
+#endif
+
+    PkgInstallProgress prog;
+    memset(&prog, 0, sizeof(prog));
+    prog.pkg_total   = pkg_count;
+    prog.queue_total = queue_total;
+
+    double   batch_start    = pkg_now_sec();
+    double   last_ui_time   = 0.0;
+    double   last_spd_time  = batch_start;
+    uint64_t last_spd_bytes = 0;
+    double   ema_bps        = 0.0;
+    int      overall_cancel = 0;
+
+    /* Track unique Title IDs that extracted a PARAM.SFO for 1s micro-PKG XMB registration */
+    char micro_tids[MAX_PKG_QUEUE][16];
+    char micro_cids[MAX_PKG_QUEUE][40];
+    int  micro_cnt = 0;
+
+    for (int pi = 0; pi < pkg_count; pi++) {
+        PkgInstallResultItem res;
+        memset(&res, 0, sizeof(res));
+        snprintf(res.name, sizeof(res.name), "%.250s", pkg_names[pi]);
+        res.size_bytes = pkg_sizes[pi];
+
+        prog.pkg_index  = pi + 1;
+        prog.pkg_copied = 0;
+        prog.pkg_size   = pkg_sizes[pi];
+        snprintf(prog.pkg_name, sizeof(prog.pkg_name), "%.250s", pkg_names[pi]);
+        if (pi + 1 < pkg_count) snprintf(prog.next_pkg_name, sizeof(prog.next_pkg_name), "%.250s", pkg_names[pi + 1]);
+        else                    prog.next_pkg_name[0] = '\0';
+        snprintf(prog.cur_entry, sizeof(prog.cur_entry), "Membaca header PKG...");
+        {
+            double el0 = pkg_now_sec() - batch_start;
+            prog.elapsed_seconds = (el0 > 0.0) ? (uint32_t)el0 : 0U;
+        }
+        if (on_progress) on_progress(&prog, userdata);
+        last_ui_time = pkg_now_sec();
+
+        PkgFile pf;
+        if (pf_open_read(&pf, pkg_paths[pi]) != 0) {
+            snprintf(res.err_msg, sizeof(res.err_msg), "Gagal buka file PKG");
+            if (summary_out && summary_out->count < MAX_PKG_QUEUE) {
+                summary_out->items[summary_out->count++] = res;
+                summary_out->fail_count++;
+            }
+            continue;
+        }
+
+        uint8_t hdr[0xC0];
+        if (pf_read_exact(&pf, hdr, sizeof(hdr)) < (ssize_t)sizeof(hdr) ||
+            hdr[0] != 0x7F || hdr[1] != 'P' || hdr[2] != 'K' || hdr[3] != 'G') {
+            pf_close(&pf);
+            snprintf(res.err_msg, sizeof(res.err_msg), "Header PKG tidak valid");
+            if (summary_out && summary_out->count < MAX_PKG_QUEUE) {
+                summary_out->items[summary_out->count++] = res;
+                summary_out->fail_count++;
+            }
+            continue;
+        }
+
+        uint16_t rev        = rd_be16(hdr + 0x04);
+        int      is_retail  = (rev & 0x8000U) ? 1 : 0;
+        uint32_t item_count = rd_be32(hdr + 0x14);
+        uint64_t data_off   = rd_be64(hdr + 0x20);
+        uint64_t data_sz    = rd_be64(hdr + 0x28);
+
+        char content_id[40];
+        memcpy(content_id, hdr + 0x30, 36);
+        content_id[36] = '\0';
+
+        char title_id[16] = "";
+        if (strlen(content_id) >= 16 && content_id[6] == '-') {
+            memcpy(title_id, content_id + 7, 9);
+            title_id[9] = '\0';
+        } else if (!extract_ps3_title_id(content_id, title_id)) {
+            snprintf(title_id, sizeof(title_id), "PKG%05d", pi + 1);
+        }
+        snprintf(res.title_id, sizeof(res.title_id), "%s", title_id);
+
+        if (item_count == 0 || item_count > 65536 || data_sz == 0) {
+            pf_close(&pf);
+            snprintf(res.err_msg, sizeof(res.err_msg), "Isi PKG kosong / rusak");
+            if (summary_out && summary_out->count < MAX_PKG_QUEUE) {
+                summary_out->items[summary_out->count++] = res;
+                summary_out->fail_count++;
+            }
+            continue;
+        }
+
+        PkgCipher cipher;
+        pkg_cipher_init(&cipher, is_retail, hdr + 0x60, hdr + 0x70);
+
+        /* Read & decrypt item table */
+        size_t tbl_bytes = (size_t)item_count * 32U;
+        uint8_t *tbl_raw = (uint8_t *)malloc(tbl_bytes);
+        PkgItem *items   = (PkgItem *)malloc((size_t)item_count * sizeof(PkgItem));
+        if (!tbl_raw || !items) {
+            free(tbl_raw); free(items); pf_close(&pf);
+            snprintf(res.err_msg, sizeof(res.err_msg), "Memori tidak cukup");
+            if (summary_out && summary_out->count < MAX_PKG_QUEUE) {
+                summary_out->items[summary_out->count++] = res;
+                summary_out->fail_count++;
+            }
+            continue;
+        }
+
+        if (pf_seek(&pf, data_off) != 0 || pf_read_exact(&pf, tbl_raw, tbl_bytes) < (ssize_t)tbl_bytes) {
+            free(tbl_raw); free(items); pf_close(&pf);
+            snprintf(res.err_msg, sizeof(res.err_msg), "Gagal baca tabel PKG");
+            if (summary_out && summary_out->count < MAX_PKG_QUEUE) {
+                summary_out->items[summary_out->count++] = res;
+                summary_out->fail_count++;
+            }
+            continue;
+        }
+        pkg_cipher_xor(&cipher, 0, tbl_raw, tbl_bytes);
+
+        uint64_t exact_pkg_payload = 0;
+        for (uint32_t k = 0; k < item_count; k++) {
+            const uint8_t *e = tbl_raw + k * 32U;
+            items[k].name_off = rd_be32(e + 0x00);
+            items[k].name_sz  = rd_be32(e + 0x04);
+            items[k].data_off = rd_be64(e + 0x08);
+            items[k].data_sz  = rd_be64(e + 0x10);
+            items[k].type     = rd_be32(e + 0x18);
+            if ((items[k].type & 0xFFU) != 4U) exact_pkg_payload += items[k].data_sz;
+        }
+        free(tbl_raw);
+
+        if (exact_pkg_payload > 0) {
+            if (prog.queue_total >= prog.pkg_size) {
+                prog.queue_total = (prog.queue_total - prog.pkg_size) + exact_pkg_payload;
+            }
+            prog.pkg_size  = exact_pkg_payload;
+            res.size_bytes = exact_pkg_payload;
+        }
+
+        /* Pre-load & dekripsi seluruh Name Table SEKALI ke RAM agar tidak seek bolak-balik
+         * ke awal file PKG pada setiap file kecil (10x lebih cepat untuk ribuan file audio/asset)! */
+        uint64_t name_min = UINT64_MAX, name_max = 0;
+        for (uint32_t k = 0; k < item_count; k++) {
+            if (items[k].name_sz == 0 || items[k].name_sz >= 255) continue;
+            uint64_t no = (uint64_t)items[k].name_off;
+            uint64_t ne = no + (uint64_t)items[k].name_sz;
+            if (no < name_min) name_min = no;
+            if (ne > name_max) name_max = ne;
+        }
+        uint8_t *name_tbl = NULL;
+        uint64_t name_tbl_off = 0;
+        size_t   name_tbl_sz  = 0;
+        if (name_min < name_max && (name_max - name_min) <= (8ULL * 1024ULL * 1024ULL)) {
+            name_tbl_off = name_min;
+            name_tbl_sz  = (size_t)(name_max - name_min);
+            name_tbl = (uint8_t *)malloc(name_tbl_sz);
+            if (name_tbl) {
+                if (pf_seek(&pf, data_off + name_tbl_off) == 0 &&
+                    pf_read_exact(&pf, name_tbl, name_tbl_sz) == (ssize_t)name_tbl_sz) {
+                    pkg_cipher_xor(&cipher, name_tbl_off, name_tbl, name_tbl_sz);
+                } else {
+                    free(name_tbl);
+                    name_tbl = NULL;
+                }
+            }
+        }
+
+        int pkg_ok = 1;
+        int extracted_sfo = 0;
+        char last_dir[MAX_PATH_LEN] = "";
+        uint64_t pf_pos = UINT64_MAX;
+
+        for (uint32_t k = 0; k < item_count; k++) {
+            if (items[k].name_sz == 0 || items[k].name_sz >= 255) continue;
+
+            uint8_t nbuf[256];
+            if (name_tbl && (uint64_t)items[k].name_off >= name_tbl_off &&
+                ((uint64_t)items[k].name_off - name_tbl_off) + items[k].name_sz <= name_tbl_sz) {
+                memcpy(nbuf, name_tbl + ((uint64_t)items[k].name_off - name_tbl_off), items[k].name_sz);
+            } else {
+                if (pf_seek(&pf, data_off + (uint64_t)items[k].name_off) != 0 ||
+                    pf_read_exact(&pf, nbuf, items[k].name_sz) < (ssize_t)items[k].name_sz) {
+                    snprintf(res.err_msg, sizeof(res.err_msg), "Gagal baca nama file di PKG");
+                    pkg_ok = 0; break;
+                }
+                pf_pos = data_off + (uint64_t)items[k].name_off + (uint64_t)items[k].name_sz;
+                pkg_cipher_xor(&cipher, (uint64_t)items[k].name_off, nbuf, items[k].name_sz);
+            }
+            nbuf[items[k].name_sz] = '\0';
+            const char *entry_name = (const char *)nbuf;
+
+            char dst_path[MAX_PATH_LEN];
+            resolve_pkg_dest_path(hdd_root, title_id, entry_name, dst_path, sizeof(dst_path));
+
+            uint32_t ft = items[k].type & 0xFFU;
+            if (ft == 4U || ft == 0x12U) {
+                /* Directory */
+                fs_mkdir_p(dst_path);
+                continue;
+            }
+
+            /* File */
+            ensure_parent_dir(dst_path, last_dir, sizeof(last_dir));
+            snprintf(prog.cur_entry, sizeof(prog.cur_entry), "%.250s", entry_name);
+
+            if (strcasecmp(entry_name, "PARAM.SFO") == 0) {
+                extracted_sfo = 1;
+            }
+
+            PkgFile out_f;
+            if (pf_open_write(&out_f, dst_path) != 0) {
+                snprintf(res.err_msg, sizeof(res.err_msg), "Gagal buat file di HDD0");
+                pkg_ok = 0; break;
+            }
+
+            uint64_t rem = items[k].data_sz;
+            uint64_t cur_rel = items[k].data_off;
+            if (rem > 0 && pf_pos != data_off + cur_rel) {
+                if (pf_seek(&pf, data_off + cur_rel) != 0) {
+                    pf_close(&out_f);
+                    snprintf(res.err_msg, sizeof(res.err_msg), "Gagal seek data PKG");
+                    pkg_ok = 0; break;
+                }
+                pf_pos = data_off + cur_rel;
+            }
+
+#ifdef __lv2ppu__
+            /* File kecil <= 256 KB (PARAM.SFO, ICON0.PNG, LIC.DAT) ditulis langsung sinkron;
+             * file besar pakai 4x1MB async writer agar baca USB NTFS & tulis HDD0 jalan paralel. */
+            int use_async = (async_ready && items[k].data_sz > (256ULL * 1024ULL)) ? 1 : 0;
+            if (use_async) {
+                wctx.err   = 0;
+                wctx.f_out = &out_f;
+                __sync_synchronize();
+            }
+#endif
+            while (rem > 0) {
+                size_t want = (rem > (uint64_t)buf_sz) ? buf_sz : (size_t)rem;
+                ssize_t nr = 0;
+#ifdef __lv2ppu__
+                if (use_async) {
+                    sys_event_t fev;
+                    if (sysEventQueueReceive(wctx.q_free, &fev, 0) != 0) {
+                        snprintf(res.err_msg, sizeof(res.err_msg), "Error antrean tulis async");
+                        pkg_ok = 0; break;
+                    }
+                    int slot = (int)fev.data_1;
+                    if (wctx.err) {
+                        sysEventPortSend(wctx.p_free, (u64)slot, 0, 0);
+                        snprintf(res.err_msg, sizeof(res.err_msg), "HDD0 penuh / gagal tulis");
+                        pkg_ok = 0; break;
+                    }
+                    nr = pf_read_exact(&pf, wctx.buf[slot], want);
+                    if (nr <= 0) {
+                        sysEventPortSend(wctx.p_free, (u64)slot, 0, 0);
+                        snprintf(res.err_msg, sizeof(res.err_msg), "Gagal baca USB saat ekstrak PKG");
+                        pkg_ok = 0; break;
+                    }
+                    pkg_cipher_xor_mt(&cwork, &cipher, cur_rel, wctx.buf[slot], (size_t)nr);
+                    sysEventPortSend(wctx.p_write, PKG_WR_CMD_WRITE, (u64)slot, (u64)nr);
+                } else
+#endif
+                {
+                    nr = pf_read_exact(&pf, io_buf, want);
+                    if (nr <= 0) {
+                        snprintf(res.err_msg, sizeof(res.err_msg), "Gagal baca USB saat ekstrak PKG");
+                        pkg_ok = 0; break;
+                    }
+#ifdef __lv2ppu__
+                    pkg_cipher_xor_mt(&cwork, &cipher, cur_rel, io_buf, (size_t)nr);
+#else
+                    pkg_cipher_xor(&cipher, cur_rel, io_buf, (size_t)nr);
+#endif
+                    if (pf_write_all(&out_f, io_buf, (size_t)nr) != 0) {
+                        snprintf(res.err_msg, sizeof(res.err_msg), "HDD0 penuh / gagal tulis");
+                        pkg_ok = 0; break;
+                    }
+                }
+                cur_rel           += (uint64_t)nr;
+                pf_pos            += (uint64_t)nr;
+                rem               -= (uint64_t)nr;
+                prog.pkg_copied   += (uint64_t)nr;
+                prog.queue_copied += (uint64_t)nr;
+
+                double now = pkg_now_sec();
+                if ((now - last_ui_time) >= 0.50) {
+                    double elapsed = now - batch_start;
+                    if (elapsed < 0.05) elapsed = 0.05;
+                    double avg_bps = (double)prog.queue_copied / elapsed;
+                    double dt = now - last_spd_time;
+                    if (dt >= 0.25) {
+                        double inst_bps = (double)(prog.queue_copied - last_spd_bytes) / dt;
+                        ema_bps = (ema_bps > 1.0) ? (0.65 * inst_bps + 0.35 * ema_bps) : inst_bps;
+                        last_spd_time  = now;
+                        last_spd_bytes = prog.queue_copied;
+                    }
+                    double disp_bps = (ema_bps > 1.0) ? ema_bps : avg_bps;
+                    prog.speed_mbps = disp_bps / (1024.0 * 1024.0);
+                    prog.elapsed_seconds = (uint32_t)elapsed;
+                    if (avg_bps > 1.0 && prog.queue_total > prog.queue_copied) {
+                        prog.eta_seconds = (uint32_t)((double)(prog.queue_total - prog.queue_copied) / avg_bps);
+                    } else {
+                        prog.eta_seconds = 0;
+                    }
+                    if (check_cancel) {
+                        double p0 = pkg_now_sec();
+                        int canc = check_cancel(userdata);
+                        double p1 = pkg_now_sec();
+                        if ((p1 - p0) > 0.4) {
+                            double pd = p1 - p0;
+                            batch_start   += pd;
+                            last_spd_time += pd;
+                            now            = p1;
+                        }
+                        if (canc) {
+                            prog.cancelled = 1;
+                            overall_cancel = 1;
+                            pkg_ok = 0;
+                            snprintf(res.err_msg, sizeof(res.err_msg), "Dibatalkan pengguna");
+                            break;
+                        }
+                    }
+                    if (on_progress) on_progress(&prog, userdata);
+                    last_ui_time = now;
+                }
+            }
+
+#ifdef __lv2ppu__
+            /* Drain SEMUA slot sebelum menutup out_f agar tidak ada race condition! */
+            if (use_async) {
+                int held[PKG_RING_SLOTS];
+                int hcnt = 0;
+                for (int d = 0; d < PKG_RING_SLOTS; d++) {
+                    sys_event_t fev;
+                    if (sysEventQueueReceive(wctx.q_free, &fev, 0) == 0) {
+                        held[hcnt++] = (int)fev.data_1;
+                    }
+                }
+                for (int d = 0; d < hcnt; d++) {
+                    sysEventPortSend(wctx.p_free, (u64)held[d], 0, 0);
+                }
+                __sync_synchronize();
+                if (wctx.err && pkg_ok) {
+                    snprintf(res.err_msg, sizeof(res.err_msg), "HDD0 penuh / gagal tulis");
+                    pkg_ok = 0;
+                }
+                wctx.f_out = NULL;
+            }
+#endif
+            pf_close(&out_f);
+            if (!pkg_ok) {
+                if (overall_cancel) fs_delete_recursive(dst_path);
+                break;
+            }
+        }
+
+        free(name_tbl);
+        free(items);
+        pf_close(&pf);
+
+        res.ok = pkg_ok;
+        if (summary_out && summary_out->count < MAX_PKG_QUEUE) {
+            summary_out->items[summary_out->count++] = res;
+            if (pkg_ok) summary_out->ok_count++;
+            else        summary_out->fail_count++;
+        }
+
+        if (pkg_ok && extracted_sfo && title_id[0] && micro_cnt < MAX_PKG_QUEUE) {
+            int dup = 0;
+            for (int m = 0; m < micro_cnt; m++) {
+                if (strcasecmp(micro_tids[m], title_id) == 0) { dup = 1; break; }
+            }
+            if (!dup) {
+                snprintf(micro_tids[micro_cnt], sizeof(micro_tids[micro_cnt]), "%s", title_id);
+                snprintf(micro_cids[micro_cnt], sizeof(micro_cids[micro_cnt]), "%s", content_id);
+                micro_cnt++;
+            }
+        }
+
+        if (overall_cancel) break;
+    }
+
+    /* Queue tiny (~2-35 KB) micro-PKGs for 1-second XMB icon registration (only for HG/DG/AP games) */
+    int micro_queued = 0;
+    if (!overall_cancel && strcmp(hdd_root, "/dev_hdd0") == 0) {
+        for (int m = 0; m < micro_cnt; m++) {
+            char gdir[MAX_PATH_LEN], sfo_p[MAX_PATH_LEN];
+            snprintf(gdir, sizeof(gdir), "%s/game/%s", hdd_root, micro_tids[m]);
+            snprintf(sfo_p, sizeof(sfo_p), "%s/PARAM.SFO", gdir);
+            char ttl[128] = "", tid[16] = "", cat[8] = "";
+            if (fs_read_param_sfo(sfo_p, ttl, sizeof(ttl), tid, sizeof(tid), cat, sizeof(cat)) == 0) {
+                if (strcasecmp(cat, "GD") == 0) continue; /* Gamedata/DLC tidak butuh ikon XMB */
+            }
+            char mpath[MAX_PATH_LEN], mname[64];
+            snprintf(mname, sizeof(mname), "micro_%s.pkg", micro_tids[m]);
+            snprintf(mpath, sizeof(mpath), "/dev_hdd0/tmp/nasiva_micro/%s", mname);
+            if (pkg_build_micro_pkg(micro_cids[m], gdir, mpath) == 0) {
+                char qerr[128] = "";
+                if (fs_queue_pkg_for_xmb(mpath, mname, NULL, NULL, NULL, qerr, sizeof(qerr)) == 0) {
+                    micro_queued++;
+                }
+            }
+        }
+    }
+
+    double tot_el = pkg_now_sec() - batch_start;
+    if (tot_el < 0.05) tot_el = 0.05;
+    if (summary_out) {
+        summary_out->total_bytes  = prog.queue_copied;
+        summary_out->total_sec    = (uint32_t)(tot_el + 0.5);
+        summary_out->avg_mbps     = ((double)prog.queue_copied / tot_el) / (1024.0 * 1024.0);
+        summary_out->micro_queued = micro_queued;
+    }
+
+#ifdef __lv2ppu__
+    if (cwork.ready) {
+        u64 cret = 0;
+        sysEventPortSend(cwork.p_req, 0, 0, 0);
+        sysThreadJoin(cthr, &cret);
+        sysEventPortDestroy(cwork.p_req);
+        sysEventPortDestroy(cwork.p_done);
+        sysEventQueueDestroy(cwork.q_req, 0);
+        sysEventQueueDestroy(cwork.q_done, 0);
+    }
+    if (async_ready) {
+        sysEventPortSend(wctx.p_write, PKG_WR_CMD_EXIT, 0, 0);
+        u64 retval = 0;
+        sysThreadJoin(wtid, &retval);
+        sysEventPortDestroy(wctx.p_write);
+        sysEventPortDestroy(wctx.p_free);
+        sysEventQueueDestroy(wctx.q_free, 0);
+        sysEventQueueDestroy(wctx.q_write, 0);
+    }
+#endif
+    for (int r = 0; r < PKG_RING_SLOTS; r++) free(ring[r]);
+    return overall_cancel ? 1 : 0;
+}
