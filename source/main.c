@@ -726,7 +726,7 @@ static void draw_main_ui(void) {
     int right_edge = SCREEN_W - PAD_X;
     gfx_text_right(right_edge, PAD_Y + 25, clk, 26.0f, COL_WHITE, 1);
     gfx_rounded_rect(right_edge - 178, PAD_Y + 2, 82, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
-    gfx_text_center(right_edge - 137, PAD_Y + 21, "v7.2.4", 13.5f, COL_WHITE, 1);
+    gfx_text_center(right_edge - 137, PAD_Y + 21, "v7.2.5", 13.5f, COL_WHITE, 1);
 
     /* Baris 1 Header (realtime): CPU, RSX, FAN %, Play Time, Total Nyala & Mati Paksa */
     uint32_t up_sec = (g_start_ms > 0) ? (uint32_t)((now_ms() - g_start_ms) / 1000ULL) : 0;
@@ -1630,7 +1630,7 @@ static void draw_main_ui(void) {
 
         char note[144];
         if (g_pkg_summary.micro_queued > 0) {
-            snprintf(note, sizeof(note), "Ikon XMB disiapkan (%d micro-PKG 1 dtk). Keluar ke XMB atau Rebuild Database jika ikon belum muncul.",
+            snprintf(note, sizeof(note), "Auto-install %d ikon XMB siap! Pilih 'Keluar ke XMB' agar ikon otomatis terpasang (1 dtk).",
                      g_pkg_summary.micro_queued);
         } else {
             snprintf(note, sizeof(note), "Instalasi selesai! Keluar ke XMB atau pilih Rebuild Database jika ikon belum muncul.");

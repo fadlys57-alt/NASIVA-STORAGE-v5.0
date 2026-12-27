@@ -1289,7 +1289,7 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
             else        summary_out->fail_count++;
         }
 
-        if (pkg_ok && extracted_sfo && title_id[0] && micro_cnt < MAX_PKG_QUEUE) {
+        if (pkg_ok && title_id[0] && micro_cnt < MAX_PKG_QUEUE) { (void)extracted_sfo;
             int dup = 0;
             for (int m = 0; m < micro_cnt; m++) {
                 if (strcasecmp(micro_tids[m], title_id) == 0) { dup = 1; break; }
@@ -1304,13 +1304,25 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
         if (overall_cancel) break;
     }
 
-    /* Queue tiny (~2-35 KB) micro-PKGs for 1-second XMB icon registration (only for HG/DG/AP games) */
+    /* Build tiny (~35-77 KB) micro-PKGs & trigger webMAN MOD auto-install on return to XMB */
     int micro_queued = 0;
-    if (!overall_cancel && strcmp(hdd_root, "/dev_hdd0") == 0) {
+    if (!overall_cancel && strcmp(hdd_root, "/dev_hdd0") == 0 && micro_cnt > 0) {
+        int has_wmm = (fs_path_exists("/dev_hdd0/plugins/webftp_server.sprx") ||
+                       fs_path_exists("/dev_hdd0/webftp_server.sprx") ||
+                       fs_path_exists("/dev_hdd0/tmp/wm_config.bin") ||
+                       fs_path_exists("/dev_hdd0/tmp/wmconfig.bin"));
+        char bat_buf[4096];
+        size_t bat_len = 0;
+        if (has_wmm) {
+            bat_len = (size_t)snprintf(bat_buf, sizeof(bat_buf), "wait 2\n");
+        }
+
         for (int m = 0; m < micro_cnt; m++) {
             char gdir[MAX_PATH_LEN], sfo_p[MAX_PATH_LEN];
             snprintf(gdir, sizeof(gdir), "%s/game/%s", hdd_root, micro_tids[m]);
             snprintf(sfo_p, sizeof(sfo_p), "%s/PARAM.SFO", gdir);
+            if (!fs_path_exists(sfo_p)) continue;
+
             char ttl[128] = "", tid[16] = "", cat[8] = "";
             if (fs_read_param_sfo(sfo_p, ttl, sizeof(ttl), tid, sizeof(tid), cat, sizeof(cat)) == 0) {
                 if (strcasecmp(cat, "GD") == 0) continue; /* Gamedata/DLC tidak butuh ikon XMB */
@@ -1319,9 +1331,32 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
             snprintf(mname, sizeof(mname), "micro_%s.pkg", micro_tids[m]);
             snprintf(mpath, sizeof(mpath), "/dev_hdd0/tmp/nasiva_micro/%s", mname);
             if (pkg_build_micro_pkg(micro_cids[m], gdir, mpath) == 0) {
-                char qerr[128] = "";
-                if (fs_queue_pkg_for_xmb(mpath, mname, NULL, NULL, NULL, qerr, sizeof(qerr)) == 0) {
-                    micro_queued++;
+                if (has_wmm) {
+                    int w = snprintf(bat_buf + bat_len, sizeof(bat_buf) - bat_len,
+                                     "/install.ps3%s\n", mpath);
+                    if (w > 0 && bat_len + (size_t)w < sizeof(bat_buf) - 64) {
+                        bat_len += (size_t)w;
+                        micro_queued++;
+                    }
+                } else {
+                    char qerr[128] = "";
+                    if (fs_queue_pkg_for_xmb(mpath, mname, NULL, NULL, NULL, qerr, sizeof(qerr)) == 0) {
+                        micro_queued++;
+                    }
+                }
+            }
+        }
+
+        /* Tulis /dev_hdd0/onxmb.bat agar webMAN MOD langsung auto-install micro-PKG saat kembali ke XMB */
+        if (has_wmm && micro_queued > 0) {
+            int w = snprintf(bat_buf + bat_len, sizeof(bat_buf) - bat_len,
+                             "del /dev_hdd0/onxmb.bat\n\n");
+            if (w > 0 && bat_len + (size_t)w < sizeof(bat_buf)) {
+                bat_len += (size_t)w;
+                PkgFile bf;
+                if (pf_open_write(&bf, "/dev_hdd0/onxmb.bat") == 0) {
+                    pf_write_all(&bf, (const uint8_t *)bat_buf, bat_len);
+                    pf_close(&bf);
                 }
             }
         }
