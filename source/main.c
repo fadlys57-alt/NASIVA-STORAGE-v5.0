@@ -603,8 +603,9 @@ static void add_device(const char *label, const char *tag, const char *path, int
 static void rebuild_devices(int rescan_ntfs) {
     if (rescan_ntfs) {
         g_ejected_fat32_mask = 0;
-        fs_ntfs_mount_all();
+        /* Probe exFAT lebih dulu lalu tutup port non-exFAT, baru mount NTFS agar handle USB libntfs tidak terganggu */
         fs_exfat_mount_all();
+        fs_ntfs_mount_all();
     }
     g_dev_count = 0;
     g_usb_mask = probe_usb_mask();
@@ -707,7 +708,7 @@ static void draw_main_ui(void) {
     int right_edge = SCREEN_W - PAD_X;
     gfx_text_right(right_edge, PAD_Y + 25, clk, 26.0f, COL_WHITE, 1);
     gfx_rounded_rect(right_edge - 178, PAD_Y + 2, 82, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
-    gfx_text_center(right_edge - 137, PAD_Y + 21, "v7.1.3", 13.5f, COL_WHITE, 1);
+    gfx_text_center(right_edge - 137, PAD_Y + 21, "v7.1.4", 13.5f, COL_WHITE, 1);
 
     /* Baris 1 Header (realtime): CPU, RSX, FAN %, Play Time, Total Nyala & Mati Paksa */
     uint32_t up_sec = (g_start_ms > 0) ? (uint32_t)((now_ms() - g_start_ms) / 1000ULL) : 0;

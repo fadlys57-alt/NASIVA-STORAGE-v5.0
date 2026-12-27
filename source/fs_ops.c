@@ -233,10 +233,10 @@ static double get_time_sec(void) {
 int fs_ntfs_mount_all(void) {
 #ifdef USE_NTFS
     fs_ntfs_unmount_all();
-    /* HDD eksternal 2.5" sering butuh 1-2 detik spin-up setelah dicolok atau bangun dari sleep.
-     * Lakukan hingga 3 percobaan mount bertahap jika percobaan pertama belum mendeteksi drive. */
-    static const unsigned int retry_delays_us[3] = { 0U, 600000U, 900000U };
-    for (int attempt = 0; attempt < 3; attempt++) {
+    /* Coba mount Read-Write lebih dulu; jika ditolak (dirty bit / Fast Startup Windows),
+     * langsung fallback ke mode READ-ONLY (seperti mmCM PFS Driver) + retry spin-up! */
+    static const unsigned int retry_delays_us[2] = { 0U, 750000U };
+    for (int attempt = 0; attempt < 2; attempt++) {
         if (retry_delays_us[attempt] > 0U) {
             usleep(retry_delays_us[attempt]);
         }
@@ -244,10 +244,15 @@ int fs_ntfs_mount_all(void) {
         if (g_ntfs_count > 0) {
             return g_ntfs_count;
         }
-        if (g_ntfs_mounts) {
-            free(g_ntfs_mounts);
-            g_ntfs_mounts = NULL;
+        if (g_ntfs_mounts) { free(g_ntfs_mounts); g_ntfs_mounts = NULL; }
+        g_ntfs_count = 0;
+
+        /* Fallback otomatis Read-Only ala mmCM agar partisi dirty/hibernated tetap terbaca! */
+        g_ntfs_count = ntfsMountAll(&g_ntfs_mounts, NTFS_DEFAULT | NTFS_RECOVER | NTFS_READ_ONLY);
+        if (g_ntfs_count > 0) {
+            return g_ntfs_count;
         }
+        if (g_ntfs_mounts) { free(g_ntfs_mounts); g_ntfs_mounts = NULL; }
         g_ntfs_count = 0;
     }
     return 0;
@@ -423,8 +428,7 @@ int fs_exfat_mount_all(void) {
         fflib_init();
         g_fflib_ready = 1;
     }
-    for (int attempt = 0; attempt < 2; attempt++) {
-        if (attempt > 0) usleep(500000U);
+    for (int attempt = 0; attempt < 1; attempt++) {
         for (int port = 0; port < MAX_EXFAT_MOUNTS && g_exfat_count < MAX_EXFAT_MOUNTS; port++) {
             /* Lewati port yang sudah di-mount native FAT32 (/dev_usb00x) agar tidak duplikat */
             char fat_p[24];
