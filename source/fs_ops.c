@@ -248,7 +248,11 @@ int fs_ntfs_mount_all(void) {
         g_ntfs_count = 0;
 
         /* Fallback otomatis Read-Only ala mmCM agar partisi dirty/hibernated tetap terbaca! */
+#ifdef NTFS_FORCE
+        g_ntfs_count = ntfsMountAll(&g_ntfs_mounts, NTFS_DEFAULT | NTFS_RECOVER | NTFS_READ_ONLY | NTFS_FORCE);
+#else
         g_ntfs_count = ntfsMountAll(&g_ntfs_mounts, NTFS_DEFAULT | NTFS_RECOVER | NTFS_READ_ONLY);
+#endif
         if (g_ntfs_count > 0) {
             return g_ntfs_count;
         }
@@ -2312,30 +2316,40 @@ void fs_get_ps3_sysinfo(Ps3SysInfo *info) {
         info->improper_shutdowns = (s_be_on > s_be_off) ? (s_be_on - s_be_off) : 0;
     }
 
-    /* Deteksi Tipe/Model PS3 via IDPS (syscall 870: sys_ss_get_console_id, byte[7] Product Sub-Code).
-     * Dibaca sekali lalu di-cache agar ringan. */
+    /* Deteksi Tipe/Model PS3 via IDPS (byte[7] Product Sub-Code).
+     * Prioritaskan AIM syscall 867 (0x19003, ss_aim_get_device_id) yang bekerja di PS3HEN & CFW,
+     * lalu fallback ke syscall 870 (sys_ss_get_console_id) untuk CFW lama. */
     static int  s_mdl_init = 0;
     static char s_mdl_str[24] = "PS3";
     if (!s_mdl_init) {
         s_mdl_init = 1;
         uint8_t idps[16];
+        int got_idps = 0;
         memset(idps, 0, sizeof(idps));
-        lv2syscall1(870, (u64)idps);
-        if ((s32)p1 == 0) {
-            const char *m = "PS3";
+        {
+            lv2syscall2(867, 0x19003, (u64)idps);
+            if ((s32)p1 == 0 && idps[7] != 0) got_idps = 1;
+        }
+        if (!got_idps) {
+            memset(idps, 0, sizeof(idps));
+            lv2syscall1(870, (u64)idps);
+            if ((s32)p1 == 0 && idps[7] != 0) got_idps = 1;
+        }
+        if (got_idps) {
+            const char *m = NULL;
             switch (idps[7]) {
-                case 0x01: m = "CECHA Fat";       break;
-                case 0x02: m = "CECHB Fat";       break;
-                case 0x03: m = "CECHC Fat";       break;
-                case 0x04: m = "CECHE Fat";       break;
-                case 0x05: m = "CECHG Fat";       break;
-                case 0x06: m = "CECHH Fat";       break;
-                case 0x07: m = "CECHJ/K Fat";     break;
-                case 0x08: m = "CECHL-Q Fat";     break;
-                case 0x09: m = "CECH-20xx Slim";  break;
-                case 0x0A: m = "CECH-21xx Slim";  break;
-                case 0x0B: m = "CECH-25xx Slim";  break;
-                case 0x0C: m = "CECH-30xx Slim";  break;
+                case 0x01: m = "CECHA Fat";        break;
+                case 0x02: m = "CECHB Fat";        break;
+                case 0x03: m = "CECHC Fat";        break;
+                case 0x04: m = "CECHE Fat";        break;
+                case 0x05: m = "CECHG Fat";        break;
+                case 0x06: m = "CECHH Fat";        break;
+                case 0x07: m = "CECHJ/K Fat";      break;
+                case 0x08: m = "CECHL-Q Fat";      break;
+                case 0x09: m = "CECH-20xx Slim";   break;
+                case 0x0A: m = "CECH-21xx Slim";   break;
+                case 0x0B: m = "CECH-25xx Slim";   break;
+                case 0x0C: m = "CECH-30xx Slim";   break;
                 case 0x0D:
                 case 0x0E:
                 case 0x0F:
@@ -2344,9 +2358,10 @@ void fs_get_ps3_sysinfo(Ps3SysInfo *info) {
                 case 0x12:
                 case 0x13: m = "CECH-42xx S.Slim"; break;
                 case 0x14: m = "CECH-43xx S.Slim"; break;
-                default:   m = "PS3";             break;
+                default:   m = NULL;               break;
             }
-            snprintf(s_mdl_str, sizeof(s_mdl_str), "%s", m);
+            if (m) snprintf(s_mdl_str, sizeof(s_mdl_str), "%s", m);
+            else   snprintf(s_mdl_str, sizeof(s_mdl_str), "PS3 (%02X)", (unsigned)idps[7]);
         }
     }
     snprintf(info->ps3_model, sizeof(info->ps3_model), "%s", s_mdl_str);
