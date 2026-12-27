@@ -79,6 +79,14 @@ int  fs_eject_all_usb(int *ntfs_done, int *fat32_done);
 int  fs_get_ntfs_count(void);
 const char *fs_get_ntfs_name(int index);
 
+int  fs_exfat_mount_all(void);
+void fs_exfat_unmount_all(void);
+int  fs_exfat_unmount_one(const char *mount_name);
+int  fs_get_exfat_count(void);
+const char *fs_get_exfat_name(int index);
+int  fs_is_exfat_path(const char *path);
+int  fs_exfat_resolve_path(const char *path, char *ff_out, size_t out_len);
+
 int  fs_list_dir(const char *path, FileEntry *entries, int max_entries);
 int  fs_mkdir_p(const char *path);
 int  fs_count_tree_items(const char *path);

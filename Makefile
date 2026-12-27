@@ -18,11 +18,11 @@ TITLE       := NASIVA STORAGE
 APPID       := NASIVA001
 CONTENTID   := UP0001-$(APPID)_00-0000000000000000
 
-CFLAGS      := -g -O2 -Wall -Wno-format-truncation -Wno-address -Wno-unused-function -DUSE_NTFS -DUSE_STB_TRUETYPE -DUSE_STB_IMAGE -mcpu=cell $(MACHDEP) $(INCLUDE)
+CFLAGS      := -g -O2 -Wall -Wno-format-truncation -Wno-address -Wno-unused-function -DUSE_NTFS -DUSE_EXFAT -DUSE_STB_TRUETYPE -DUSE_STB_IMAGE -mcpu=cell $(MACHDEP) $(INCLUDE)
 CXXFLAGS    := $(CFLAGS)
 LDFLAGS     := $(MACHDEP) -L$(PSL1GHT)/ppu/lib -Wl,-Map,$(notdir $@).map
 
-LIBS        := ../lib/libntfs_ext.a -lrsx -lgcm_sys -lsysutil -lio -lsysfs -lsysmodule -llv2 -lm
+LIBS        := ../lib/libntfs_ext.a ../lib/libfatfs.a -lrsx -lgcm_sys -lsysutil -lio -lsysfs -lsysmodule -llv2 -lm
 
 ifneq ($(BUILD),$(notdir $(CURDIR)))
 

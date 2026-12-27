@@ -32,6 +32,41 @@ static ntfs_md *g_ntfs_mounts = NULL;
 static int      g_ntfs_count  = 0;
 #endif
 
+#ifdef USE_EXFAT
+#define DIR FF_DIR
+#include "fatfs/ff.h"
+#undef DIR
+#if defined(__has_include)
+#  if __has_include("fatfs/fflib.h")
+#    include "fatfs/fflib.h"
+#  else
+extern int fflib_init(void);
+extern int fflib_attach(int id, uint64_t dev_id, int nowait);
+extern int fflib_detach(int id);
+#  endif
+#else
+extern int fflib_init(void);
+extern int fflib_attach(int id, uint64_t dev_id, int nowait);
+extern int fflib_detach(int id);
+#endif
+#define MAX_EXFAT_MOUNTS 8
+typedef struct {
+    int   active;
+    int   port;
+    char  name[16];
+    char  ff_drv[8];
+    FATFS fs;
+} ExfatMount;
+static ExfatMount g_exfat_mounts[MAX_EXFAT_MOUNTS];
+static int        g_exfat_count = 0;
+static int        g_fflib_ready = 0;
+
+static inline uint64_t exfat_usb_dev_id(int port) {
+    return (port < 6) ? (0x10300000000000AULL + (uint64_t)port)
+                      : (0x10300000000001FULL + (uint64_t)(port - 6));
+}
+#endif
+
 int calc_percent_u64(uint64_t copied, uint64_t total) {
     if (total == 0) return 100;
     if (copied >= total) return 100;
@@ -200,9 +235,24 @@ static double get_time_sec(void) {
 int fs_ntfs_mount_all(void) {
 #ifdef USE_NTFS
     fs_ntfs_unmount_all();
-    g_ntfs_count = ntfsMountAll(&g_ntfs_mounts, NTFS_DEFAULT | NTFS_RECOVER);
-    if (g_ntfs_count < 0) g_ntfs_count = 0;
-    return g_ntfs_count;
+    /* HDD eksternal 2.5" sering butuh 1-2 detik spin-up setelah dicolok atau bangun dari sleep.
+     * Lakukan hingga 3 percobaan mount bertahap jika percobaan pertama belum mendeteksi drive. */
+    static const unsigned int retry_delays_us[3] = { 0U, 600000U, 900000U };
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (retry_delays_us[attempt] > 0U) {
+            usleep(retry_delays_us[attempt]);
+        }
+        g_ntfs_count = ntfsMountAll(&g_ntfs_mounts, NTFS_DEFAULT | NTFS_RECOVER);
+        if (g_ntfs_count > 0) {
+            return g_ntfs_count;
+        }
+        if (g_ntfs_mounts) {
+            free(g_ntfs_mounts);
+            g_ntfs_mounts = NULL;
+        }
+        g_ntfs_count = 0;
+    }
+    return 0;
 #else
     return 0;
 #endif
@@ -268,8 +318,9 @@ int fs_eject_fat32_usb(const char *dev_path) {
 }
 
 int fs_eject_all_usb(int *ntfs_done, int *fat32_done) {
-    int n_cnt = fs_get_ntfs_count();
+    int n_cnt = fs_get_ntfs_count() + fs_get_exfat_count();
     fs_ntfs_unmount_all();
+    fs_exfat_unmount_all();
     if (ntfs_done) *ntfs_done = n_cnt;
 
     int f_cnt = 0;
@@ -302,6 +353,128 @@ const char *fs_get_ntfs_name(int index) {
     return NULL;
 }
 
+int fs_is_exfat_path(const char *path) {
+    if (!path) return 0;
+    const char *p = (path[0] == '/') ? (path + 1) : path;
+    return (strncasecmp(p, "exfat", 5) == 0 && p[5] >= '0' && p[5] <= '7' && p[6] == ':') ? 1 : 0;
+}
+
+int fs_exfat_resolve_path(const char *path, char *ff_out, size_t out_len) {
+#ifdef USE_EXFAT
+    if (!fs_is_exfat_path(path) || !ff_out || out_len < 4) return -1;
+    const char *p = (path[0] == '/') ? (path + 1) : path;
+    int idx = p[5] - '0';
+    if (idx < 0 || idx >= g_exfat_count || !g_exfat_mounts[idx].active) return -1;
+    const char *rest = p + 7; /* after "exfatN:" */
+    if (*rest == '/') rest++;
+    if (*rest) snprintf(ff_out, out_len, "%s/%s", g_exfat_mounts[idx].ff_drv, rest);
+    else       snprintf(ff_out, out_len, "%s/", g_exfat_mounts[idx].ff_drv);
+    return 0;
+#else
+    (void)path; (void)ff_out; (void)out_len;
+    return -1;
+#endif
+}
+
+void fs_exfat_unmount_all(void) {
+#ifdef USE_EXFAT
+    for (int i = 0; i < MAX_EXFAT_MOUNTS; i++) {
+        if (g_exfat_mounts[i].active) {
+            f_mount(NULL, g_exfat_mounts[i].ff_drv, 0);
+            fflib_detach(g_exfat_mounts[i].port);
+            g_exfat_mounts[i].active = 0;
+        }
+    }
+    g_exfat_count = 0;
+#endif
+}
+
+int fs_exfat_unmount_one(const char *mount_name) {
+#ifdef USE_EXFAT
+    if (!mount_name || !mount_name[0]) return -1;
+    const char *p = (mount_name[0] == '/') ? (mount_name + 1) : mount_name;
+    char target[32];
+    size_t j = 0;
+    while (p[j] && p[j] != ':' && p[j] != '/' && j + 1 < sizeof(target)) {
+        target[j] = p[j]; j++;
+    }
+    target[j] = '\0';
+    for (int i = 0; i < g_exfat_count; i++) {
+        if (g_exfat_mounts[i].active && strcasecmp(g_exfat_mounts[i].name, target) == 0) {
+            f_mount(NULL, g_exfat_mounts[i].ff_drv, 0);
+            fflib_detach(g_exfat_mounts[i].port);
+            for (int k = i; k + 1 < g_exfat_count; k++) {
+                g_exfat_mounts[k] = g_exfat_mounts[k + 1];
+                snprintf(g_exfat_mounts[k].name, sizeof(g_exfat_mounts[k].name), "exfat%d", k);
+            }
+            g_exfat_count--;
+            g_exfat_mounts[g_exfat_count].active = 0;
+            return 0;
+        }
+    }
+#else
+    (void)mount_name;
+#endif
+    return -1;
+}
+
+int fs_exfat_mount_all(void) {
+#if defined(USE_EXFAT) && defined(__lv2ppu__)
+    fs_exfat_unmount_all();
+    if (!g_fflib_ready) {
+        fflib_init();
+        g_fflib_ready = 1;
+    }
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0) usleep(500000U);
+        for (int port = 0; port < MAX_EXFAT_MOUNTS && g_exfat_count < MAX_EXFAT_MOUNTS; port++) {
+            /* Lewati port yang sudah di-mount native FAT32 (/dev_usb00x) agar tidak duplikat */
+            char fat_p[24];
+            snprintf(fat_p, sizeof(fat_p), "/dev_usb00%d", port);
+            sysFSStat fst;
+            if (sysLv2FsStat(fat_p, &fst) == 0) continue;
+
+            if (fflib_attach(port, exfat_usb_dev_id(port), 1) != FR_OK) continue;
+            ExfatMount *m = &g_exfat_mounts[g_exfat_count];
+            memset(m, 0, sizeof(*m));
+            m->port = port;
+            snprintf(m->ff_drv, sizeof(m->ff_drv), "%d:", port);
+            if (f_mount(&m->fs, m->ff_drv, 1) == FR_OK) {
+                /* Terima exFAT (MBR/GPT) maupun FAT32-on-GPT yang tidak di-mount OS PS3 */
+                m->active = 1;
+                snprintf(m->name, sizeof(m->name), "exfat%d", g_exfat_count);
+                g_exfat_count++;
+            } else {
+                f_mount(NULL, m->ff_drv, 0);
+                fflib_detach(port);
+            }
+        }
+        if (g_exfat_count > 0 || fs_get_ntfs_count() > 0) break;
+    }
+    return g_exfat_count;
+#else
+    return 0;
+#endif
+}
+
+int fs_get_exfat_count(void) {
+#ifdef USE_EXFAT
+    return g_exfat_count;
+#else
+    return 0;
+#endif
+}
+
+const char *fs_get_exfat_name(int index) {
+#ifdef USE_EXFAT
+    if (index >= 0 && index < g_exfat_count && g_exfat_mounts[index].active)
+        return g_exfat_mounts[index].name;
+#else
+    (void)index;
+#endif
+    return NULL;
+}
+
 #ifdef USE_NTFS
 static int is_ntfs_path(const char *path) {
     if (!path) return 0;
@@ -325,6 +498,25 @@ static void join_path(const char *base, const char *name, char *out, size_t out_
 }
 
 static int fs_stat_size(const char *path, uint64_t *size_out, int *is_dir_out) {
+#ifdef USE_EXFAT
+    if (fs_is_exfat_path(path)) {
+        char fpath[MAX_PATH_LEN];
+        if (fs_exfat_resolve_path(path, fpath, sizeof(fpath)) != 0) return -1;
+        /* Root drive ("0:/") tidak diterima f_stat di FatFs, tapi selalu valid sebagai folder */
+        size_t fl = strlen(fpath);
+        if (fl <= 3 && fpath[fl - 1] == '/') {
+            if (size_out)   *size_out   = 0;
+            if (is_dir_out) *is_dir_out = 1;
+            return 0;
+        }
+        if (fl > 3 && fpath[fl - 1] == '/') fpath[fl - 1] = '\0';
+        FILINFO fno;
+        if (f_stat(fpath, &fno) != FR_OK) return -1;
+        if (size_out)   *size_out   = (uint64_t)fno.fsize;
+        if (is_dir_out) *is_dir_out = (fno.fattrib & AM_DIR) ? 1 : 0;
+        return 0;
+    }
+#endif
 #ifdef USE_NTFS
     if (is_ntfs_path(path)) {
         char npath[MAX_PATH_LEN]; ntfs_norm(path, npath, sizeof(npath));
@@ -363,6 +555,29 @@ static int entry_cmp(const void *a, const void *b) {
 
 int fs_list_dir(const char *path, FileEntry *entries, int max_entries) {
     int count = 0;
+
+#ifdef USE_EXFAT
+    if (fs_is_exfat_path(path)) {
+        char fpath[MAX_PATH_LEN];
+        if (fs_exfat_resolve_path(path, fpath, sizeof(fpath)) != 0) return 0;
+        size_t fl = strlen(fpath);
+        if (fl > 3 && fpath[fl - 1] == '/') fpath[fl - 1] = '\0';
+        FF_DIR dir;
+        if (f_opendir(&dir, fpath) != FR_OK) return 0;
+        FILINFO fno;
+        while (count < max_entries && f_readdir(&dir, &fno) == FR_OK && fno.fname[0] != '\0') {
+            if (strcmp(fno.fname, ".") == 0 || strcmp(fno.fname, "..") == 0) continue;
+            memset(&entries[count], 0, sizeof(FileEntry));
+            strncpy(entries[count].name, fno.fname, sizeof(entries[count].name) - 1);
+            entries[count].is_dir = (fno.fattrib & AM_DIR) ? 1 : 0;
+            entries[count].size   = (uint64_t)fno.fsize;
+            count++;
+        }
+        f_closedir(&dir);
+        if (count > 1) qsort(entries, (size_t)count, sizeof(FileEntry), entry_cmp);
+        return count;
+    }
+#endif
 
 #ifdef USE_NTFS
     if (is_ntfs_path(path)) {
@@ -428,6 +643,20 @@ int fs_list_dir(const char *path, FileEntry *entries, int max_entries) {
 
 int fs_mkdir_p(const char *path) {
     char tmp[MAX_PATH_LEN];
+#ifdef USE_EXFAT
+    if (fs_is_exfat_path(path)) {
+        if (fs_exfat_resolve_path(path, tmp, sizeof(tmp)) != 0) return -1;
+        size_t tl = strlen(tmp);
+        if (tl > 3 && tmp[tl - 1] == '/') tmp[tl - 1] = '\0';
+        char *colon = strchr(tmp, ':');
+        char *start = colon ? (colon + 2) : (tmp + 1);
+        for (char *p = start; *p; p++) {
+            if (*p == '/') { *p = '\0'; f_mkdir(tmp); *p = '/'; }
+        }
+        f_mkdir(tmp);
+        return 0;
+    }
+#endif
 #ifdef USE_NTFS
     if (is_ntfs_path(path)) {
         ntfs_norm(path, tmp, sizeof(tmp));
@@ -463,6 +692,32 @@ int fs_mkdir_p(const char *path) {
 }
 
 int fs_count_tree_items(const char *path) {
+#ifdef USE_EXFAT
+    if (fs_is_exfat_path(path)) {
+        char fpath[MAX_PATH_LEN];
+        if (fs_exfat_resolve_path(path, fpath, sizeof(fpath)) != 0) return 0;
+        size_t fl = strlen(fpath);
+        if (fl > 3 && fpath[fl - 1] == '/') fpath[fl - 1] = '\0';
+        int is_dir = 0;
+        if (fs_stat_size(path, NULL, &is_dir) != 0) return 0;
+        if (!is_dir) return 1;
+        FF_DIR dir;
+        if (f_opendir(&dir, fpath) != FR_OK) return 1;
+        int total = 1;
+        FILINFO fno;
+        while (f_readdir(&dir, &fno) == FR_OK && fno.fname[0] != '\0') {
+            if (strcmp(fno.fname, ".") == 0 || strcmp(fno.fname, "..") == 0) continue;
+            if (fno.fattrib & AM_DIR) {
+                char child[MAX_PATH_LEN]; join_path(path, fno.fname, child, sizeof(child));
+                total += fs_count_tree_items(child);
+            } else {
+                total++;
+            }
+        }
+        f_closedir(&dir);
+        return total;
+    }
+#endif
 #ifdef USE_NTFS
     if (is_ntfs_path(path)) {
         char npath[MAX_PATH_LEN]; ntfs_norm(path, npath, sizeof(npath));
@@ -579,6 +834,43 @@ int fs_delete_recursive_cb(const char *path, int *done_cnt, int total_est,
                            DeleteProgressCallback on_del, void *userdata) {
     const char *sl = strrchr(path, '/');
     const char *base = sl ? (sl + 1) : path;
+
+#ifdef USE_EXFAT
+    if (fs_is_exfat_path(path)) {
+        char fpath[MAX_PATH_LEN];
+        if (fs_exfat_resolve_path(path, fpath, sizeof(fpath)) != 0) return -1;
+        size_t fl = strlen(fpath);
+        if (fl > 3 && fpath[fl - 1] == '/') fpath[fl - 1] = '\0';
+        int is_dir = 0;
+        if (fs_stat_size(path, NULL, &is_dir) != 0) return -1;
+        if (!is_dir) {
+            int r = (f_unlink(fpath) == FR_OK) ? 0 : -1;
+            int cur = done_cnt ? ++(*done_cnt) : 1;
+            if (on_del) on_del(cur, total_est, base, userdata);
+            return r;
+        }
+        FF_DIR dir;
+        if (f_opendir(&dir, fpath) != FR_OK) return -1;
+        FILINFO fno;
+        while (f_readdir(&dir, &fno) == FR_OK && fno.fname[0] != '\0') {
+            if (strcmp(fno.fname, ".") == 0 || strcmp(fno.fname, "..") == 0) continue;
+            char child[MAX_PATH_LEN]; join_path(path, fno.fname, child, sizeof(child));
+            if (fno.fattrib & AM_DIR) {
+                fs_delete_recursive_cb(child, done_cnt, total_est, on_del, userdata);
+            } else {
+                char cf[MAX_PATH_LEN];
+                if (fs_exfat_resolve_path(child, cf, sizeof(cf)) == 0) f_unlink(cf);
+                int cur = done_cnt ? ++(*done_cnt) : 1;
+                if (on_del) on_del(cur, total_est, fno.fname, userdata);
+            }
+        }
+        f_closedir(&dir);
+        int r = (f_unlink(fpath) == FR_OK) ? 0 : -1;
+        int cur = done_cnt ? ++(*done_cnt) : 1;
+        if (on_del) on_del(cur, total_est, base, userdata);
+        return r;
+    }
+#endif
 
 #ifdef USE_NTFS
     if (is_ntfs_path(path)) {
@@ -731,6 +1023,31 @@ static int add_file_task(const char *src_path, const char *dst_path, uint64_t kn
 static int collect_dir_recursive(const char *src_path, const char *dst_path,
                                  CopyTask *tasks, int *task_count, int max_tasks,
                                  uint64_t *total_bytes_out) {
+#ifdef USE_EXFAT
+    if (fs_is_exfat_path(src_path)) {
+        char fsrc[MAX_PATH_LEN];
+        if (fs_exfat_resolve_path(src_path, fsrc, sizeof(fsrc)) != 0) return -1;
+        size_t fl = strlen(fsrc);
+        if (fl > 3 && fsrc[fl - 1] == '/') fsrc[fl - 1] = '\0';
+        FF_DIR dir;
+        if (f_opendir(&dir, fsrc) != FR_OK) return -1;
+        FILINFO fno;
+        while (*task_count < max_tasks && f_readdir(&dir, &fno) == FR_OK && fno.fname[0] != '\0') {
+            if (strcmp(fno.fname, ".") == 0 || strcmp(fno.fname, "..") == 0) continue;
+            char next_src[MAX_PATH_LEN], next_dst[MAX_PATH_LEN];
+            join_path(src_path, fno.fname, next_src, sizeof(next_src));
+            join_path(dst_path, fno.fname, next_dst, sizeof(next_dst));
+            if (fno.fattrib & AM_DIR) {
+                collect_dir_recursive(next_src, next_dst, tasks, task_count, max_tasks, total_bytes_out);
+            } else {
+                if (is_split_cont_with_first(next_src, strstr(dst_path, "/PS3ISO") != NULL)) continue;
+                add_file_task(next_src, next_dst, (uint64_t)fno.fsize, tasks, task_count, max_tasks, total_bytes_out);
+            }
+        }
+        f_closedir(&dir);
+        return 0;
+    }
+#endif
 #ifdef USE_NTFS
     if (is_ntfs_path(src_path)) {
         char nsrc[MAX_PATH_LEN]; ntfs_norm(src_path, nsrc, sizeof(nsrc));
@@ -820,10 +1137,31 @@ int fs_collect_copy_tasks(const char *src_path, const char *dst_path,
     return collect_dir_recursive(src_path, dst_path, tasks, task_count, max_tasks, total_bytes_out);
 }
 
-typedef struct { int use_ntfs; int fd; } DirectFile;
+typedef struct {
+    int use_ntfs;
+    int use_exfat;
+    int fd;
+#ifdef USE_EXFAT
+    FIL *ff;
+#endif
+} DirectFile;
 
 static int df_open_read(DirectFile *df, const char *path) {
-    df->use_ntfs = 0; df->fd = -1;
+    memset(df, 0, sizeof(*df));
+    df->fd = -1;
+#ifdef USE_EXFAT
+    if (fs_is_exfat_path(path)) {
+        char fpath[MAX_PATH_LEN];
+        if (fs_exfat_resolve_path(path, fpath, sizeof(fpath)) != 0) return -1;
+        df->ff = (FIL *)malloc(sizeof(FIL));
+        if (!df->ff) return -1;
+        if (f_open(df->ff, fpath, FA_READ) != FR_OK) {
+            free(df->ff); df->ff = NULL; return -1;
+        }
+        df->use_exfat = 1;
+        return 0;
+    }
+#endif
 #ifdef USE_NTFS
     if (is_ntfs_path(path)) {
         char npath[MAX_PATH_LEN]; ntfs_norm(path, npath, sizeof(npath));
@@ -844,7 +1182,21 @@ static int df_open_read(DirectFile *df, const char *path) {
 }
 
 static int df_open_write(DirectFile *df, const char *path) {
-    df->use_ntfs = 0; df->fd = -1;
+    memset(df, 0, sizeof(*df));
+    df->fd = -1;
+#ifdef USE_EXFAT
+    if (fs_is_exfat_path(path)) {
+        char fpath[MAX_PATH_LEN];
+        if (fs_exfat_resolve_path(path, fpath, sizeof(fpath)) != 0) return -1;
+        df->ff = (FIL *)malloc(sizeof(FIL));
+        if (!df->ff) return -1;
+        if (f_open(df->ff, fpath, FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) {
+            free(df->ff); df->ff = NULL; return -1;
+        }
+        df->use_exfat = 1;
+        return 0;
+    }
+#endif
 #ifdef USE_NTFS
     if (is_ntfs_path(path)) {
         char npath[MAX_PATH_LEN]; ntfs_norm(path, npath, sizeof(npath));
@@ -870,6 +1222,13 @@ static int df_open_write(DirectFile *df, const char *path) {
 }
 
 static ssize_t df_read(DirectFile *df, void *buf, size_t len) {
+#ifdef USE_EXFAT
+    if (df->use_exfat && df->ff) {
+        UINT br = 0;
+        if (f_read(df->ff, buf, (UINT)len, &br) != FR_OK) return -1;
+        return (ssize_t)br;
+    }
+#endif
 #ifdef USE_NTFS
     if (df->use_ntfs) return ps3ntfs_read(df->fd, buf, len);
 #endif
@@ -886,6 +1245,13 @@ static int df_write_all(DirectFile *df, const uint8_t *buf, size_t len) {
     size_t done = 0;
     while (done < len) {
         ssize_t n = 0;
+#ifdef USE_EXFAT
+        if (df->use_exfat && df->ff) {
+            UINT bw = 0;
+            if (f_write(df->ff, buf + done, (UINT)(len - done), &bw) != FR_OK) return -1;
+            n = (ssize_t)bw;
+        } else
+#endif
 #ifdef USE_NTFS
         if (df->use_ntfs) n = ps3ntfs_write(df->fd, (const char *)(buf + done), len - done);
         else
@@ -906,6 +1272,15 @@ static int df_write_all(DirectFile *df, const uint8_t *buf, size_t len) {
 }
 
 static void df_close(DirectFile *df) {
+#ifdef USE_EXFAT
+    if (df->use_exfat && df->ff) {
+        f_close(df->ff);
+        free(df->ff);
+        df->ff = NULL;
+        df->use_exfat = 0;
+        return;
+    }
+#endif
     if (df->fd < 0) return;
 #ifdef USE_NTFS
     if (df->use_ntfs) { ps3ntfs_close(df->fd); df->fd = -1; return; }
@@ -1127,7 +1502,7 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
 
         int num_parts = (abs_parts >= 2) ? abs_parts : 1;
         DirectFile first_in;
-        first_in.use_ntfs = 0;
+        memset(&first_in, 0, sizeof(first_in));
         first_in.fd = -1;
         int first_in_opened = 0;
         if (num_parts == 1) {
@@ -1784,6 +2159,23 @@ int fs_get_disk_space(const char *path, uint64_t *total_out, uint64_t *free_out)
     if (total_out) *total_out = 0;
     if (free_out)  *free_out  = 0;
     if (!path || !path[0]) return -1;
+
+#ifdef USE_EXFAT
+    if (fs_is_exfat_path(path)) {
+        char fpath[MAX_PATH_LEN];
+        if (fs_exfat_resolve_path(path, fpath, sizeof(fpath)) != 0) return -1;
+        char drv[8];
+        snprintf(drv, sizeof(drv), "%.2s", fpath);
+        DWORD fre_clust = 0;
+        FATFS *pfs = NULL;
+        if (f_getfree(drv, &fre_clust, &pfs) != FR_OK || !pfs) return -1;
+        uint64_t sec_sz = 512ULL;
+        uint64_t cl_sz  = (uint64_t)pfs->csize * sec_sz;
+        if (total_out) *total_out = (pfs->n_fatent >= 2) ? ((uint64_t)(pfs->n_fatent - 2) * cl_sz) : 0ULL;
+        if (free_out)  *free_out  = (uint64_t)fre_clust * cl_sz;
+        return 0;
+    }
+#endif
 
 #ifdef USE_NTFS
     if (is_ntfs_path(path)) {

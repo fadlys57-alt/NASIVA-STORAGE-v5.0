@@ -15,6 +15,11 @@
 #ifdef USE_NTFS
 #include "ntfs.h"
 #endif
+#ifdef USE_EXFAT
+#define DIR FF_DIR
+#include "fatfs/ff.h"
+#undef DIR
+#endif
 
 #define SMART_JOURNAL_PATH "/dev_hdd0/tmp/nasiva_smart_journal.txt"
 #define HDD_BENCH_PATH     "/dev_hdd0/tmp/nasiva_hdd_bench.tmp"
@@ -657,7 +662,8 @@ int usb_speed_test_run(const char *dev_label, const char *dev_tag, const char *d
     const uint64_t min_read_sample = 4ULL * 1024ULL * 1024ULL;
     const uint64_t max_read_bytes  = (uint64_t)USB_READ_BENCH_MB * 1024ULL * 1024ULL;
 
-    int is_ntfs = 0;
+    int is_ntfs  = 0;
+    int is_exfat = fs_is_exfat_path(dev_path);
 #ifdef USE_NTFS
     is_ntfs = is_ntfs_like(dev_path);
 #endif
@@ -691,7 +697,30 @@ int usb_speed_test_run(const char *dev_label, const char *dev_tag, const char *d
             }
         }
 #endif
-        if (!is_ntfs) {
+#ifdef USE_EXFAT
+        if (is_exfat) {
+            char fpath[MAX_PATH_LEN];
+            if (fs_exfat_resolve_path(sample_path, fpath, sizeof(fpath)) == 0) {
+                FIL *ff = (FIL *)malloc(sizeof(FIL));
+                if (ff && f_open(ff, fpath, FA_READ) == FR_OK) {
+                    while (done < target) {
+                        UINT want = (UINT)((target - done > BENCH_CHUNK_SIZE) ? BENCH_CHUNK_SIZE : (target - done));
+                        UINT nr = 0;
+                        if (f_read(ff, buf, want, &nr) != FR_OK || nr == 0) break;
+                        done += (uint64_t)nr;
+                        if (on_step) {
+                            int pct = 10 + (int)((done * 90ULL) / target);
+                            on_step("Mengukur kecepatan BACA USB (Read-Only)...", sample_name, pct > 100 ? 100 : pct);
+                        }
+                    }
+                    f_close(ff);
+                    ok = (done >= min_read_sample);
+                }
+                free(ff);
+            }
+        }
+#endif
+        if (!is_ntfs && !is_exfat) {
 #ifdef __lv2ppu__
             s32 fd = -1;
             if (sysLv2FsOpen(sample_path, SYS_O_RDONLY, &fd, 0, NULL, 0) == 0) {
@@ -775,7 +804,44 @@ int usb_speed_test_run(const char *dev_label, const char *dev_tag, const char *d
         }
     }
 #endif
-    if (!is_ntfs) {
+#ifdef USE_EXFAT
+    if (is_exfat) {
+        char ftmp[MAX_PATH_LEN];
+        if (fs_exfat_resolve_path(tmp_path, ftmp, sizeof(ftmp)) == 0) {
+            FIL *ff = (FIL *)malloc(sizeof(FIL));
+            if (ff && f_open(ff, ftmp, FA_WRITE | FA_CREATE_ALWAYS) == FR_OK) {
+                double t0 = bench_time_sec();
+                int w_ok = 1;
+                for (int i = 0; i < USB_TEMP_BENCH_MB; i++) {
+                    UINT nw = 0;
+                    if (f_write(ff, buf, BENCH_CHUNK_SIZE, &nw) != FR_OK || nw != BENCH_CHUNK_SIZE) { w_ok = 0; break; }
+                    if (on_step) on_step("Mengukur Write USB (16 MB temp)...", out->device_label, ((i + 1) * 50) / USB_TEMP_BENCH_MB);
+                }
+                f_close(ff);
+                double dt0 = bench_time_sec() - t0;
+                if (w_ok && dt0 > 0.001) w_mbps = ((double)total / (1024.0 * 1024.0)) / dt0;
+                if (w_ok && f_open(ff, ftmp, FA_READ) == FR_OK) {
+                    double t1 = bench_time_sec();
+                    int r_ok = 1;
+                    for (int i = 0; i < USB_TEMP_BENCH_MB; i++) {
+                        UINT nr = 0;
+                        if (f_read(ff, buf, BENCH_CHUNK_SIZE, &nr) != FR_OK || nr == 0) { r_ok = 0; break; }
+                        if (on_step) on_step("Mengukur Read USB (16 MB temp)...", out->device_label, 50 + ((i + 1) * 50) / USB_TEMP_BENCH_MB);
+                    }
+                    f_close(ff);
+                    double dt1 = bench_time_sec() - t1;
+                    if (r_ok && dt1 > 0.001) {
+                        r_mbps = ((double)total / (1024.0 * 1024.0)) / dt1;
+                        ok = 1;
+                    }
+                }
+                f_unlink(ftmp);
+            }
+            free(ff);
+        }
+    }
+#endif
+    if (!is_ntfs && !is_exfat) {
 #ifdef __lv2ppu__
         s32 fd = -1;
         if (sysLv2FsOpen(tmp_path, SYS_O_WRONLY | SYS_O_CREAT | SYS_O_TRUNC, &fd, 0666, NULL, 0) == 0) {
@@ -851,7 +917,8 @@ int usb_quick_speed_probe(const char *dev_path, double *mbps_out, int *rating_ou
     double t0 = bench_time_sec();
     int ok = 0;
 
-    int is_ntfs = 0;
+    int is_ntfs  = 0;
+    int is_exfat = fs_is_exfat_path(dev_path);
 #ifdef USE_NTFS
     is_ntfs = is_ntfs_like(dev_path);
     if (is_ntfs) {
@@ -870,7 +937,26 @@ int usb_quick_speed_probe(const char *dev_path, double *mbps_out, int *rating_ou
         }
     }
 #endif
-    if (!is_ntfs) {
+#ifdef USE_EXFAT
+    if (is_exfat) {
+        char fpath[MAX_PATH_LEN];
+        if (fs_exfat_resolve_path(sample_path, fpath, sizeof(fpath)) == 0) {
+            FIL *ff = (FIL *)malloc(sizeof(FIL));
+            if (ff && f_open(ff, fpath, FA_READ) == FR_OK) {
+                while (done < target) {
+                    UINT want = (UINT)((target - done > BENCH_CHUNK_SIZE) ? BENCH_CHUNK_SIZE : (target - done));
+                    UINT nr = 0;
+                    if (f_read(ff, buf, want, &nr) != FR_OK || nr == 0) break;
+                    done += (uint64_t)nr;
+                }
+                f_close(ff);
+                ok = (done >= min_sample);
+            }
+            free(ff);
+        }
+    }
+#endif
+    if (!is_ntfs && !is_exfat) {
 #ifdef __lv2ppu__
         s32 fd = -1;
         if (sysLv2FsOpen(sample_path, SYS_O_RDONLY, &fd, 0, NULL, 0) == 0) {

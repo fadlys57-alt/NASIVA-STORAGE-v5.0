@@ -604,6 +604,7 @@ static void rebuild_devices(int rescan_ntfs) {
     if (rescan_ntfs) {
         g_ejected_fat32_mask = 0;
         fs_ntfs_mount_all();
+        fs_exfat_mount_all();
     }
     g_dev_count = 0;
     g_usb_mask = probe_usb_mask();
@@ -618,6 +619,16 @@ static void rebuild_devices(int rescan_ntfs) {
         snprintf(lbl, sizeof(lbl), "USB %s", nm);
         snprintf(pth, sizeof(pth), "%s:/", nm);
         add_device(lbl, tag, pth, ICON_USB);
+    }
+
+    int ec = fs_get_exfat_count();
+    for (int i = 0; i < ec; i++) {
+        const char *nm = fs_get_exfat_name(i);
+        if (!nm) continue;
+        char lbl[48], pth[64];
+        snprintf(lbl, sizeof(lbl), "USB %s", nm);
+        snprintf(pth, sizeof(pth), "%s:/", nm);
+        add_device(lbl, "exFAT", pth, ICON_USB);
     }
 
     for (int u = 0; u < 8; u++) {
@@ -696,7 +707,7 @@ static void draw_main_ui(void) {
     int right_edge = SCREEN_W - PAD_X;
     gfx_text_right(right_edge, PAD_Y + 25, clk, 26.0f, COL_WHITE, 1);
     gfx_rounded_rect(right_edge - 178, PAD_Y + 2, 82, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
-    gfx_text_center(right_edge - 137, PAD_Y + 21, "v7.0.1", 13.5f, COL_WHITE, 1);
+    gfx_text_center(right_edge - 137, PAD_Y + 21, "v7.1", 13.5f, COL_WHITE, 1);
 
     /* Baris 1 Header (realtime): CPU, RSX, FAN %, Play Time, Total Nyala & Mati Paksa */
     uint32_t up_sec = (g_start_ms > 0) ? (uint32_t)((now_ms() - g_start_ms) / 1000ULL) : 0;
@@ -1861,10 +1872,11 @@ static int check_pad_cancel(void *userdata) {
 
 static void do_refresh_devices(void) {
     gfx_clear_cover_cache();
-    show_busy_modal("Scanning Devices...", "Mendeteksi HDD Eksternal USB & NTFS", "Mohon tunggu sebentar...", -1);
+    show_busy_modal("Scanning Devices...", "Mendeteksi HDD USB, NTFS & exFAT/GPT...", "Mohon tunggu 1-2 detik...", -1);
     rebuild_devices(1);
     refresh_usb_header_status();
-    snprintf(g_toast, sizeof(g_toast), "Devices diperbarui! Terdeteksi %d drive NTFS.", fs_get_ntfs_count());
+    snprintf(g_toast, sizeof(g_toast), "Devices diperbarui! NTFS: %d, exFAT: %d.",
+             fs_get_ntfs_count(), fs_get_exfat_count());
     if (!fs_path_exists(g_cur_path) && g_dev_count > 0) {
         strncpy(g_cur_path, g_devices[0].path, sizeof(g_cur_path) - 1);
     }
@@ -2654,6 +2666,7 @@ static void execute_delete_installed_games(void) {
 static void trigger_rebuild_database(void) {
     show_busy_modal("Rebuild Database...", "Melepas USB aman & menyiapkan Rebuild Database", "PS3 akan restart otomatis...", 100);
     fs_ntfs_unmount_all();
+    fs_exfat_unmount_all();
     fs_mkdir_p("/dev_hdd0/mms");
 #ifdef __lv2ppu__
     s32 fd = -1;
@@ -2717,6 +2730,19 @@ static void build_usb_pick_list(int mode) {
         const char *tag = (strncasecmp(nm, "ext", 3) == 0) ? "EXT" : "NTFS";
         snprintf(it->label, sizeof(it->label), "USB %s", nm);
         snprintf(it->tag, sizeof(it->tag), "%s", tag);
+        snprintf(it->path, sizeof(it->path), "%s:/", nm);
+        snprintf(it->mount_name, sizeof(it->mount_name), "%s", nm);
+        fs_get_disk_space(it->path, NULL, &it->free_bytes);
+    }
+
+    int ec = fs_get_exfat_count();
+    for (int i = 0; i < ec && g_usb_pick_count < MAX_DEVICES; i++) {
+        const char *nm = fs_get_exfat_name(i);
+        if (!nm) continue;
+        UsbPickItem *it = &g_usb_pick[g_usb_pick_count++];
+        memset(it, 0, sizeof(*it));
+        snprintf(it->label, sizeof(it->label), "USB %s", nm);
+        snprintf(it->tag, sizeof(it->tag), "exFAT");
         snprintf(it->path, sizeof(it->path), "%s:/", nm);
         snprintf(it->mount_name, sizeof(it->mount_name), "%s", nm);
         fs_get_disk_space(it->path, NULL, &it->free_bytes);
@@ -2795,6 +2821,8 @@ static void execute_usb_eject_item(const UsbPickItem *it) {
             slot = it->path[10] - '0';
         }
         if (slot >= 0) g_ejected_fat32_mask |= (1U << slot);
+    } else if (strncasecmp(it->mount_name, "exfat", 5) == 0) {
+        fs_exfat_unmount_one(it->mount_name);
     } else {
         fs_ntfs_unmount_one(it->mount_name);
     }
@@ -3125,7 +3153,7 @@ int main(int argc, char *argv[]) {
             if (cur_mask != g_usb_mask) {
                 rebuild_devices(0);
                 refresh_usb_header_status();
-                snprintf(g_toast, sizeof(g_toast), "Perubahan USB terdeteksi! Tekan SELECT jika HDD NTFS.");
+                snprintf(g_toast, sizeof(g_toast), "Perubahan USB terdeteksi! Tekan SELECT jika HDD NTFS/exFAT.");
                 dirty = 1;
             }
         }
@@ -3369,6 +3397,7 @@ int main(int argc, char *argv[]) {
     }
 
     fs_ntfs_unmount_all();
+    fs_exfat_unmount_all();
     gfx_shutdown();
     ioPadEnd();
     return 0;

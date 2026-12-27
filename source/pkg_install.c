@@ -14,10 +14,17 @@
 #ifdef __lv2ppu__
 #include <sys/file.h>
 #include <lv2/sysfs.h>
+#include <sys/thread.h>
+#include <sys/event_queue.h>
 #endif
 
 #ifdef USE_NTFS
 #include "ntfs.h"
+#endif
+#ifdef USE_EXFAT
+#define DIR FF_DIR
+#include "fatfs/ff.h"
+#undef DIR
 #endif
 
 /* =========================================================================
@@ -225,7 +232,11 @@ static void pkg_cipher_xor(PkgCipher *c, uint64_t rel_off, uint8_t *buf, size_t 
  * ========================================================================= */
 typedef struct {
     int use_ntfs;
+    int use_exfat;
     int fd;
+#ifdef USE_EXFAT
+    FIL *ff;
+#endif
 } PkgFile;
 
 #ifdef USE_NTFS
@@ -241,7 +252,21 @@ static void pkg_ntfs_norm(const char *in, char *out, size_t out_len) {
 #endif
 
 static int pf_open_read(PkgFile *pf, const char *path) {
-    pf->use_ntfs = 0; pf->fd = -1;
+    memset(pf, 0, sizeof(*pf));
+    pf->fd = -1;
+#ifdef USE_EXFAT
+    if (fs_is_exfat_path(path)) {
+        char fpath[MAX_PATH_LEN];
+        if (fs_exfat_resolve_path(path, fpath, sizeof(fpath)) != 0) return -1;
+        pf->ff = (FIL *)malloc(sizeof(FIL));
+        if (!pf->ff) return -1;
+        if (f_open(pf->ff, fpath, FA_READ) != FR_OK) {
+            free(pf->ff); pf->ff = NULL; return -1;
+        }
+        pf->use_exfat = 1;
+        return 0;
+    }
+#endif
 #ifdef USE_NTFS
     if (pkg_is_ntfs(path)) {
         char np[MAX_PATH_LEN]; pkg_ntfs_norm(path, np, sizeof(np));
@@ -262,7 +287,21 @@ static int pf_open_read(PkgFile *pf, const char *path) {
 }
 
 static int pf_open_write(PkgFile *pf, const char *path) {
-    pf->use_ntfs = 0; pf->fd = -1;
+    memset(pf, 0, sizeof(*pf));
+    pf->fd = -1;
+#ifdef USE_EXFAT
+    if (fs_is_exfat_path(path)) {
+        char fpath[MAX_PATH_LEN];
+        if (fs_exfat_resolve_path(path, fpath, sizeof(fpath)) != 0) return -1;
+        pf->ff = (FIL *)malloc(sizeof(FIL));
+        if (!pf->ff) return -1;
+        if (f_open(pf->ff, fpath, FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) {
+            free(pf->ff); pf->ff = NULL; return -1;
+        }
+        pf->use_exfat = 1;
+        return 0;
+    }
+#endif
 #ifdef USE_NTFS
     if (pkg_is_ntfs(path)) {
         char np[MAX_PATH_LEN]; pkg_ntfs_norm(path, np, sizeof(np));
@@ -284,6 +323,11 @@ static int pf_open_write(PkgFile *pf, const char *path) {
 }
 
 static int pf_seek(PkgFile *pf, uint64_t offset) {
+#ifdef USE_EXFAT
+    if (pf->use_exfat && pf->ff) {
+        return (f_lseek(pf->ff, (FSIZE_t)offset) == FR_OK) ? 0 : -1;
+    }
+#endif
 #ifdef USE_NTFS
     if (pf->use_ntfs) {
         return (ps3ntfs_seek64(pf->fd, (s64)offset, SEEK_SET) >= 0) ? 0 : -1;
@@ -301,6 +345,13 @@ static ssize_t pf_read_exact(PkgFile *pf, uint8_t *buf, size_t len) {
     size_t done = 0;
     while (done < len) {
         ssize_t n = 0;
+#ifdef USE_EXFAT
+        if (pf->use_exfat && pf->ff) {
+            UINT br = 0;
+            if (f_read(pf->ff, buf + done, (UINT)(len - done), &br) != FR_OK) return -1;
+            n = (ssize_t)br;
+        } else
+#endif
 #ifdef USE_NTFS
         if (pf->use_ntfs) n = ps3ntfs_read(pf->fd, (char *)(buf + done), len - done);
         else
@@ -324,6 +375,13 @@ static int pf_write_all(PkgFile *pf, const uint8_t *buf, size_t len) {
     size_t done = 0;
     while (done < len) {
         ssize_t n = 0;
+#ifdef USE_EXFAT
+        if (pf->use_exfat && pf->ff) {
+            UINT bw = 0;
+            if (f_write(pf->ff, buf + done, (UINT)(len - done), &bw) != FR_OK) return -1;
+            n = (ssize_t)bw;
+        } else
+#endif
 #ifdef USE_NTFS
         if (pf->use_ntfs) n = ps3ntfs_write(pf->fd, (const char *)(buf + done), len - done);
         else
@@ -344,6 +402,15 @@ static int pf_write_all(PkgFile *pf, const uint8_t *buf, size_t len) {
 }
 
 static void pf_close(PkgFile *pf) {
+#ifdef USE_EXFAT
+    if (pf->use_exfat && pf->ff) {
+        f_close(pf->ff);
+        free(pf->ff);
+        pf->ff = NULL;
+        pf->use_exfat = 0;
+        return;
+    }
+#endif
     if (pf->fd < 0) return;
 #ifdef USE_NTFS
     if (pf->use_ntfs) { ps3ntfs_close(pf->fd); pf->fd = -1; return; }
@@ -549,6 +616,44 @@ static int read_pkg_header_size(const char *path, uint64_t *data_sz_out) {
     return 0;
 }
 
+#define PKG_RING_SLOTS 4
+#define PKG_CHUNK_SIZE (1024 * 1024) /* 4 x 1 MB = 4 MB ring buffer: USB NTFS/FAT32 read + AES paralel dengan tulis HDD0 */
+
+#ifdef __lv2ppu__
+#define PKG_WR_CMD_WRITE 1ULL
+#define PKG_WR_CMD_EXIT  2ULL
+
+typedef struct {
+    PkgFile           *volatile f_out;
+    uint8_t           *buf[PKG_RING_SLOTS];
+    sys_event_queue_t  q_write;
+    sys_event_port_t   p_write;
+    sys_event_queue_t  q_free;
+    sys_event_port_t   p_free;
+    volatile int       err;
+} PkgAsyncWriteCtx;
+
+static void pkg_writer_thread(void *arg) {
+    PkgAsyncWriteCtx *ctx = (PkgAsyncWriteCtx *)arg;
+    sys_event_t ev;
+    for (;;) {
+        if (sysEventQueueReceive(ctx->q_write, &ev, 0) != 0) break;
+        if (ev.data_1 == PKG_WR_CMD_EXIT) break;
+        if (ev.data_1 == PKG_WR_CMD_WRITE) {
+            int slot = (int)ev.data_2;
+            size_t len = (size_t)ev.data_3;
+            if (!ctx->err && ctx->f_out && len > 0) {
+                if (pf_write_all(ctx->f_out, ctx->buf[slot], len) != 0) {
+                    ctx->err = -4;
+                }
+            }
+            sysEventPortSend(ctx->p_free, (u64)slot, 0, 0);
+        }
+    }
+    sysThreadExit(0);
+}
+#endif
+
 int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
                              const char pkg_names[][256],
                              int pkg_count,
@@ -571,13 +676,53 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
         }
     }
 
-    size_t buf_sz = 1024 * 1024; /* 1 MB 64-byte aligned streaming buffer */
-    uint8_t *io_buf = (uint8_t *)memalign(64, buf_sz);
-    if (!io_buf) {
-        buf_sz = 256 * 1024;
-        io_buf = (uint8_t *)memalign(64, buf_sz);
-        if (!io_buf) return -1;
+    size_t buf_sz = PKG_CHUNK_SIZE;
+    uint8_t *ring[PKG_RING_SLOTS] = { NULL, NULL, NULL, NULL };
+    int ring_ok = 1;
+    for (int r = 0; r < PKG_RING_SLOTS; r++) {
+        ring[r] = (uint8_t *)memalign(64, buf_sz);
+        if (!ring[r]) { ring_ok = 0; break; }
     }
+    if (!ring_ok) {
+        for (int r = 0; r < PKG_RING_SLOTS; r++) { free(ring[r]); ring[r] = NULL; }
+        buf_sz = 256 * 1024;
+        ring[0] = (uint8_t *)memalign(64, buf_sz);
+        if (!ring[0]) return -1;
+    }
+    uint8_t *io_buf = ring[0];
+
+#ifdef __lv2ppu__
+    PkgAsyncWriteCtx wctx;
+    memset(&wctx, 0, sizeof(wctx));
+    sys_ppu_thread_t wtid = 0;
+    int async_ready = 0;
+    if (ring_ok) {
+        for (int r = 0; r < PKG_RING_SLOTS; r++) wctx.buf[r] = ring[r];
+        sys_event_queue_attr_t qattr_w = { SYS_EVENT_QUEUE_FIFO, SYS_EVENT_QUEUE_PPU, "PkgWrQ" };
+        sys_event_queue_attr_t qattr_f = { SYS_EVENT_QUEUE_FIFO, SYS_EVENT_QUEUE_PPU, "PkgFrQ" };
+        if (sysEventQueueCreate(&wctx.q_write, &qattr_w, SYS_EVENT_QUEUE_KEY_LOCAL, PKG_RING_SLOTS + 4) == 0) {
+            if (sysEventQueueCreate(&wctx.q_free, &qattr_f, SYS_EVENT_QUEUE_KEY_LOCAL, PKG_RING_SLOTS + 4) == 0) {
+                if (sysEventPortCreate(&wctx.p_write, SYS_EVENT_PORT_LOCAL, SYS_EVENT_PORT_NO_NAME) == 0 &&
+                    sysEventPortCreate(&wctx.p_free,  SYS_EVENT_PORT_LOCAL, SYS_EVENT_PORT_NO_NAME) == 0 &&
+                    sysEventPortConnectLocal(wctx.p_write, wctx.q_write) == 0 &&
+                    sysEventPortConnectLocal(wctx.p_free,  wctx.q_free)  == 0 &&
+                    sysThreadCreate(&wtid, pkg_writer_thread, &wctx, 992, 256 * 1024, THREAD_JOINABLE, "nasiva_pkw") == 0) {
+                    for (int r = 0; r < PKG_RING_SLOTS; r++) {
+                        sysEventPortSend(wctx.p_free, (u64)r, 0, 0);
+                    }
+                    async_ready = 1;
+                } else {
+                    sysEventPortDestroy(wctx.p_write);
+                    sysEventPortDestroy(wctx.p_free);
+                    sysEventQueueDestroy(wctx.q_free, 0);
+                    sysEventQueueDestroy(wctx.q_write, 0);
+                }
+            } else {
+                sysEventQueueDestroy(wctx.q_write, 0);
+            }
+        }
+    }
+#endif
 
     PkgInstallProgress prog;
     memset(&prog, 0, sizeof(prog));
@@ -764,17 +909,53 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
                 pkg_ok = 0; break;
             }
 
+#ifdef __lv2ppu__
+            /* File kecil <= 256 KB (PARAM.SFO, ICON0.PNG, LIC.DAT) ditulis langsung sinkron;
+             * file besar pakai 4x1MB async writer agar baca USB NTFS & tulis HDD0 jalan paralel. */
+            int use_async = (async_ready && items[k].data_sz > (256ULL * 1024ULL)) ? 1 : 0;
+            if (use_async) {
+                wctx.err   = 0;
+                wctx.f_out = &out_f;
+                __sync_synchronize();
+            }
+#endif
             while (rem > 0) {
                 size_t want = (rem > (uint64_t)buf_sz) ? buf_sz : (size_t)rem;
-                ssize_t nr = pf_read_exact(&pf, io_buf, want);
-                if (nr <= 0) {
-                    snprintf(res.err_msg, sizeof(res.err_msg), "Gagal baca USB saat ekstrak PKG");
-                    pkg_ok = 0; break;
-                }
-                pkg_cipher_xor(&cipher, cur_rel, io_buf, (size_t)nr);
-                if (pf_write_all(&out_f, io_buf, (size_t)nr) != 0) {
-                    snprintf(res.err_msg, sizeof(res.err_msg), "HDD0 penuh / gagal tulis");
-                    pkg_ok = 0; break;
+                ssize_t nr = 0;
+#ifdef __lv2ppu__
+                if (use_async) {
+                    sys_event_t fev;
+                    if (sysEventQueueReceive(wctx.q_free, &fev, 0) != 0) {
+                        snprintf(res.err_msg, sizeof(res.err_msg), "Error antrean tulis async");
+                        pkg_ok = 0; break;
+                    }
+                    int slot = (int)fev.data_1;
+                    if (wctx.err) {
+                        sysEventPortSend(wctx.p_free, (u64)slot, 0, 0);
+                        snprintf(res.err_msg, sizeof(res.err_msg), "HDD0 penuh / gagal tulis");
+                        pkg_ok = 0; break;
+                    }
+                    nr = pf_read_exact(&pf, wctx.buf[slot], want);
+                    if (nr <= 0) {
+                        sysEventPortSend(wctx.p_free, (u64)slot, 0, 0);
+                        snprintf(res.err_msg, sizeof(res.err_msg), "Gagal baca USB saat ekstrak PKG");
+                        pkg_ok = 0; break;
+                    }
+                    pkg_cipher_xor(&cipher, cur_rel, wctx.buf[slot], (size_t)nr);
+                    sysEventPortSend(wctx.p_write, PKG_WR_CMD_WRITE, (u64)slot, (u64)nr);
+                } else
+#endif
+                {
+                    nr = pf_read_exact(&pf, io_buf, want);
+                    if (nr <= 0) {
+                        snprintf(res.err_msg, sizeof(res.err_msg), "Gagal baca USB saat ekstrak PKG");
+                        pkg_ok = 0; break;
+                    }
+                    pkg_cipher_xor(&cipher, cur_rel, io_buf, (size_t)nr);
+                    if (pf_write_all(&out_f, io_buf, (size_t)nr) != 0) {
+                        snprintf(res.err_msg, sizeof(res.err_msg), "HDD0 penuh / gagal tulis");
+                        pkg_ok = 0; break;
+                    }
                 }
                 cur_rel           += (uint64_t)nr;
                 rem               -= (uint64_t)nr;
@@ -824,6 +1005,28 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
                 }
             }
 
+#ifdef __lv2ppu__
+            /* Drain SEMUA slot sebelum menutup out_f agar tidak ada race condition! */
+            if (use_async) {
+                int held[PKG_RING_SLOTS];
+                int hcnt = 0;
+                for (int d = 0; d < PKG_RING_SLOTS; d++) {
+                    sys_event_t fev;
+                    if (sysEventQueueReceive(wctx.q_free, &fev, 0) == 0) {
+                        held[hcnt++] = (int)fev.data_1;
+                    }
+                }
+                for (int d = 0; d < hcnt; d++) {
+                    sysEventPortSend(wctx.p_free, (u64)held[d], 0, 0);
+                }
+                __sync_synchronize();
+                if (wctx.err && pkg_ok) {
+                    snprintf(res.err_msg, sizeof(res.err_msg), "HDD0 penuh / gagal tulis");
+                    pkg_ok = 0;
+                }
+                wctx.f_out = NULL;
+            }
+#endif
             pf_close(&out_f);
             if (!pkg_ok) {
                 if (overall_cancel) fs_delete_recursive(dst_path);
@@ -888,6 +1091,17 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
         summary_out->micro_queued = micro_queued;
     }
 
-    free(io_buf);
+#ifdef __lv2ppu__
+    if (async_ready) {
+        sysEventPortSend(wctx.p_write, PKG_WR_CMD_EXIT, 0, 0);
+        u64 retval = 0;
+        sysThreadJoin(wtid, &retval);
+        sysEventPortDestroy(wctx.p_write);
+        sysEventPortDestroy(wctx.p_free);
+        sysEventQueueDestroy(wctx.q_free, 0);
+        sysEventQueueDestroy(wctx.q_write, 0);
+    }
+#endif
+    for (int r = 0; r < PKG_RING_SLOTS; r++) free(ring[r]);
     return overall_cancel ? 1 : 0;
 }
