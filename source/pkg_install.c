@@ -639,6 +639,29 @@ static void ensure_parent_dir(const char *file_path, char *last_dir, size_t last
 /* =========================================================================
  * Micro-PKG Builder (~2–35 KB Debug PKG for 1-second XMB icon registration)
  * ========================================================================= */
+static void dbg_crypt_buf(const uint8_t digest16[16], uint64_t start_blk, uint8_t *buf, size_t len) {
+    uint8_t key[64];
+    memset(key, 0, sizeof(key));
+    memcpy(key + 0x00, digest16 + 0, 8);
+    memcpy(key + 0x08, digest16 + 0, 8);
+    memcpy(key + 0x10, digest16 + 8, 8);
+    memcpy(key + 0x18, digest16 + 8, 8);
+
+    uint64_t blk = start_blk;
+    size_t off = 0;
+    uint8_t sha[20];
+    while (off < len) {
+        wr_be64(key + 0x38, blk);
+        mbedtls_sha1_ret(key, 64, sha);
+        size_t take = (len - off > 16U) ? 16U : (len - off);
+        for (size_t i = 0; i < take; i++) {
+            buf[off + i] ^= sha[i];
+        }
+        off += take;
+        blk++;
+    }
+}
+
 int pkg_build_micro_pkg(const char *content_id, const char *game_dir, const char *out_pkg_path) {
     if (!content_id || !content_id[0] || !game_dir || !out_pkg_path) return -1;
 
@@ -656,7 +679,7 @@ int pkg_build_micro_pkg(const char *content_id, const char *game_dir, const char
     unsigned char *datas[2] = { sfo_buf, icon_buf };
     size_t lens[2] = { sfo_len, icon_len };
 
-    /* Align each item to 16 bytes inside data section */
+    /* Align each entry & payload to 16 bytes inside data section */
     uint32_t table_sz = (uint32_t)item_cnt * 32U;
     uint32_t cur_off = table_sz;
     uint32_t name_off[2], name_sz[2], data_off[2];
@@ -665,57 +688,111 @@ int pkg_build_micro_pkg(const char *content_id, const char *game_dir, const char
         name_sz[i]  = (uint32_t)strlen(names[i]);
         cur_off = (cur_off + name_sz[i] + 15U) & ~15U;
     }
+    uint32_t desc_len = cur_off;
     for (int i = 0; i < item_cnt; i++) {
         data_off[i] = cur_off;
         cur_off = (cur_off + (uint32_t)lens[i] + 15U) & ~15U;
     }
     uint32_t enc_data_sz = cur_off;
-    uint32_t hdr_sz = 0xC0U;
-    uint32_t total_sz = hdr_sz + enc_data_sz + 0x60U;
+
+    /* Layout resmi PS3 Debug PKG (psl1ght / pkg.py):
+     *   0x000..0x07F : Header (0x80)
+     *   0x080..0x08F : headerSHA = SHA1(Header)[3..18]
+     *   0x090..0x0BF : metaBlockSHAPadEnc2 (0x30)
+     *   0x0C0..0x0FF : MetaHeader (0x40, 5 entries: DRM=3 Free, ContentType=5 GameExec, PkgType=0xE)
+     *   0x100..0x10F : metaBlockSHA = SHA1(MetaHeader)[3..18]
+     *   0x110..0x13F : metaBlockSHAPadEnc (0x30)
+     *   0x140..      : Encrypted Data (enc_data_sz)
+     *   trailing     : 0x60 zero footer */
+    const uint32_t data_start = 0x140U;
+    const uint32_t total_sz   = data_start + enc_data_sz + 0x60U;
 
     uint8_t *pkg = (uint8_t *)calloc(1, total_sz);
     if (!pkg) { free(sfo_buf); free(icon_buf); return -1; }
 
-    /* Populate PS3 Debug PKG Header (0x00..0xBF) */
+    /* 1) Populate Header (0x00..0x7F) dengan contentID/QADigest/KLicensee masih nol untuk QA_Digest */
     pkg[0] = 0x7F; pkg[1] = 'P'; pkg[2] = 'K'; pkg[3] = 'G';
-    wr_be16(pkg + 0x04, 0x0000);       /* Debug revision */
-    wr_be16(pkg + 0x06, 0x0001);       /* PS3 type */
-    wr_be32(pkg + 0x08, 0x000000C0U);  /* metadata offset */
-    wr_be32(pkg + 0x0C, 0x00000000U);  /* metadata count */
-    wr_be32(pkg + 0x10, hdr_sz);       /* header size */
+    wr_be32(pkg + 0x04, 0x00000001U);  /* PS3 Debug PKG */
+    wr_be32(pkg + 0x08, 0x000000C0U);  /* pkgInfoOff */
+    wr_be32(pkg + 0x0C, 0x00000005U);  /* meta count = 5 */
+    wr_be32(pkg + 0x10, 0x00000080U);  /* headSize = 0x80 */
     wr_be32(pkg + 0x14, (uint32_t)item_cnt);
     wr_be64(pkg + 0x18, (uint64_t)total_sz);
-    wr_be64(pkg + 0x20, (uint64_t)hdr_sz);
+    wr_be64(pkg + 0x20, (uint64_t)data_start);
     wr_be64(pkg + 0x28, (uint64_t)enc_data_sz);
-    snprintf((char *)(pkg + 0x30), 37, "%.36s", content_id);
 
-    /* Populate plaintext data section (item table + names + file payloads) */
-    uint8_t *dsec = pkg + hdr_sz;
+    /* 2) Populate plaintext data section (item table + names + file payloads) */
+    uint8_t *dsec = pkg + data_start;
     for (int i = 0; i < item_cnt; i++) {
         uint8_t *ent = dsec + i * 32;
         wr_be32(ent + 0x00, name_off[i]);
         wr_be32(ent + 0x04, name_sz[i]);
         wr_be64(ent + 0x08, (uint64_t)data_off[i]);
         wr_be64(ent + 0x10, (uint64_t)lens[i]);
-        wr_be32(ent + 0x18, 0x00000003U); /* raw file */
+        wr_be32(ent + 0x18, 0x80000003U); /* TYPE_OVERWRITE_ALLOWED | TYPE_RAW */
         memcpy(dsec + name_off[i], names[i], name_sz[i]);
         memcpy(dsec + data_off[i], datas[i], lens[i]);
     }
 
-    /* Deterministic digest seed at 0x60 (SHA-1 of content_id + sfo) */
-    uint8_t sha[20];
-    mbedtls_sha1_ret(sfo_buf, sfo_len, sha);
-    memcpy(pkg + 0x60, sha, 16);
-    memcpy(pkg + 0x70, sha, 16);
+    /* 3) Hitung QA_Digest sesuai pkg.py: SHA1(file_datas + header_0x80 + file_desc_table) */
+    mbedtls_sha1_context qa_ctx;
+    mbedtls_sha1_init(&qa_ctx);
+    mbedtls_sha1_starts_ret(&qa_ctx);
+    for (int i = 0; i < item_cnt; i++) {
+        mbedtls_sha1_update_ret(&qa_ctx, datas[i], lens[i]);
+    }
+    mbedtls_sha1_update_ret(&qa_ctx, pkg, 0x80U);
+    mbedtls_sha1_update_ret(&qa_ctx, dsec, desc_len);
+    uint8_t qa_sha[20];
+    mbedtls_sha1_finish_ret(&qa_ctx, qa_sha);
+    mbedtls_sha1_free(&qa_ctx);
 
-    /* Encrypt data section with PS3 Debug SHA-1 CTR */
+    /* 4) Isi ContentID (0x30), QADigest (0x60), dan KLicensee (0x70 = crypt(QA, 0xFFFFFFFFFFFFFFFF, zeros)) */
+    snprintf((char *)(pkg + 0x30), 37, "%.36s", content_id);
+    memcpy(pkg + 0x60, qa_sha, 16);
+    memset(pkg + 0x70, 0, 16);
+    dbg_crypt_buf(pkg + 0x60, 0xFFFFFFFFFFFFFFFFULL, pkg + 0x70, 16);
+
+    /* 5) Populate MetaHeader (0xC0..0xFF, 0x40 bytes) */
+    uint8_t *meta = pkg + 0xC0;
+    wr_be32(meta + 0x00, 1U);
+    wr_be32(meta + 0x04, 4U);
+    wr_be32(meta + 0x08, 3U);          /* drmType = 3 (Free) */
+    wr_be32(meta + 0x0C, 2U);
+    wr_be32(meta + 0x10, 4U);
+    wr_be32(meta + 0x14, 5U);          /* contentType = 5 (GameExec -> /dev_hdd0/game/<TID>) */
+    wr_be32(meta + 0x18, 3U);
+    wr_be32(meta + 0x1C, 4U);
+    wr_be32(meta + 0x20, 0x0EU);       /* packageType = 0xE (normal GameExec) */
+    wr_be32(meta + 0x24, 4U);
+    wr_be32(meta + 0x28, 8U);
+    wr_be16(meta + 0x2C, 0U);          /* secondaryVersion */
+    wr_be16(meta + 0x2E, 0U);
+    wr_be32(meta + 0x30, enc_data_sz); /* dataSize */
+    wr_be32(meta + 0x34, 5U);
+    wr_be32(meta + 0x38, 4U);
+    wr_be16(meta + 0x3C, 0x1061U);     /* packagedBy */
+    wr_be16(meta + 0x3E, 0U);          /* packageVersion */
+
+    /* 6) Hitung headerSHA (0x80..0x8F) & metaBlockSHA (0x100..0x10F) serta padding terenkripsi (0x90..0xBF, 0x110..0x13F) */
+    uint8_t h_sha[20], m_sha[20];
+    mbedtls_sha1_ret(pkg,  0x80U, h_sha);
+    mbedtls_sha1_ret(meta, 0x40U, m_sha);
+    memcpy(pkg + 0x80,  h_sha + 3, 16);
+    memcpy(pkg + 0x100, m_sha + 3, 16);
+
+    uint8_t m_pad[0x30], h_pad[0x30];
+    memset(m_pad, 0, sizeof(m_pad));
+    dbg_crypt_buf(pkg + 0x100, 0ULL, m_pad, sizeof(m_pad));
+    memcpy(h_pad, m_pad, sizeof(h_pad));
+    dbg_crypt_buf(pkg + 0x80,  0ULL, h_pad, sizeof(h_pad));
+    memcpy(pkg + 0x90,  h_pad, sizeof(h_pad));
+    memcpy(pkg + 0x110, m_pad, sizeof(m_pad));
+
+    /* 7) Enkripsi data section (0x140..) dengan Debug SHA-1 CTR */
     PkgCipher c;
     pkg_cipher_init(&c, 0, pkg + 0x60, pkg + 0x70);
     pkg_cipher_xor(&c, 0, dsec, enc_data_sz);
-
-    /* Trailing SHA-1 hash of PKG up to footer */
-    mbedtls_sha1_ret(pkg, hdr_sz + enc_data_sz, sha);
-    memcpy(pkg + hdr_sz + enc_data_sz, sha, 20);
 
     char last_d[MAX_PATH_LEN] = "";
     ensure_parent_dir(out_pkg_path, last_d, sizeof(last_d));
