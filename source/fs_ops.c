@@ -1917,5 +1917,46 @@ void fs_get_ps3_sysinfo(Ps3SysInfo *info) {
         info->shutdown_count     = s_be_off;
         info->improper_shutdowns = (s_be_on > s_be_off) ? (s_be_on - s_be_off) : 0;
     }
+
+    /* Deteksi Tipe/Model PS3 via IDPS (syscall 870: sys_ss_get_console_id, byte[7] Product Sub-Code).
+     * Dibaca sekali lalu di-cache agar ringan. */
+    static int  s_mdl_init = 0;
+    static char s_mdl_str[24] = "PS3";
+    if (!s_mdl_init) {
+        s_mdl_init = 1;
+        uint8_t idps[16];
+        memset(idps, 0, sizeof(idps));
+        lv2syscall1(870, (u64)idps);
+        if ((s32)p1 == 0) {
+            const char *m = "PS3";
+            switch (idps[7]) {
+                case 0x01: m = "CECHA Fat";       break;
+                case 0x02: m = "CECHB Fat";       break;
+                case 0x03: m = "CECHC Fat";       break;
+                case 0x04: m = "CECHE Fat";       break;
+                case 0x05: m = "CECHG Fat";       break;
+                case 0x06: m = "CECHH Fat";       break;
+                case 0x07: m = "CECHJ/K Fat";     break;
+                case 0x08: m = "CECHL-Q Fat";     break;
+                case 0x09: m = "CECH-20xx Slim";  break;
+                case 0x0A: m = "CECH-21xx Slim";  break;
+                case 0x0B: m = "CECH-25xx Slim";  break;
+                case 0x0C: m = "CECH-30xx Slim";  break;
+                case 0x0D:
+                case 0x0E:
+                case 0x0F:
+                case 0x10: m = "CECH-40xx S.Slim"; break;
+                case 0x11:
+                case 0x12:
+                case 0x13: m = "CECH-42xx S.Slim"; break;
+                case 0x14: m = "CECH-43xx S.Slim"; break;
+                default:   m = "PS3";             break;
+            }
+            snprintf(s_mdl_str, sizeof(s_mdl_str), "%s", m);
+        }
+    }
+    snprintf(info->ps3_model, sizeof(info->ps3_model), "%s", s_mdl_str);
+#else
+    snprintf(info->ps3_model, sizeof(info->ps3_model), "PS3");
 #endif
 }

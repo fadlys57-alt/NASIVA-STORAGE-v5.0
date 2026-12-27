@@ -160,6 +160,7 @@ typedef struct {
     uint32_t bringup_count;
     uint32_t shutdown_count;
     uint32_t improper_shutdowns;
+    char     ps3_model[24]; /* misal "CECH-25xx Slim", "CECH-42xx S.Slim" */
 } Ps3SysInfo;
 
 void fs_get_ps3_sysinfo(Ps3SysInfo *info);

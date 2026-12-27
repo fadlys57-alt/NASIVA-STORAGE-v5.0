@@ -2,6 +2,7 @@
 #include "fs_ops.h"
 #include "save_resign.h"
 #include "hdd_health.h"
+#include "pkg_install.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -110,8 +111,11 @@ typedef struct {
 /* Antrean PKG untuk Confirm & Auto-Install Multi-Part */
 static char      g_pkg_paths[64][MAX_PATH_LEN];
 static char      g_pkg_names[64][256];
-static uint64_t  g_pkg_total_sz = 0;
-static int       g_pkg_count = 0;
+static uint64_t           g_pkg_total_sz = 0;
+static int                g_pkg_count = 0;
+static PkgInstallSummary  g_pkg_summary;
+static PkgInstallProgress g_last_pkg_prog;
+static int                g_pkg_res_scroll = 0;
 
 static char      g_toast[160] = "";
 static char      g_err_modal_msg[256] = "";
@@ -171,8 +175,8 @@ static const char *MENU_ITEMS[] = {
     "Copy to game (HDD0)",
     "Copy & Resign Savedata",
     "Backup Savedata ke USB",
-    "Install PKG (Satuan)",
-    "Install PKG (Multi / Parts)",
+    "Install PKG Langsung (Satuan)",
+    "Install PKG Langsung (Multi / Parts)",
     "Copy",
     "Cut (Move)",
     "Paste here",
@@ -676,7 +680,12 @@ static void draw_main_ui(void) {
     }
 
     gfx_text_ttf(PAD_X + 62, PAD_Y + 26, "NASIVA STORAGE", 28.0f, COL_WHITE, 1);
-    gfx_text_ttf(PAD_X + 64, PAD_Y + 46, "nasivabekasi.com  |  2026", 15.0f, COL_SILVER, 0);
+    char sub_hdr[64];
+    if (g_sysinfo.ps3_model[0])
+        snprintf(sub_hdr, sizeof(sub_hdr), "nasivabekasi.com  |  %s", g_sysinfo.ps3_model);
+    else
+        snprintf(sub_hdr, sizeof(sub_hdr), "nasivabekasi.com  |  2026");
+    gfx_text_ttf(PAD_X + 64, PAD_Y + 46, sub_hdr, 15.0f, COL_SILVER, 0);
 
     time_t now = time(NULL);
     struct tm *tmv = localtime(&now);
@@ -687,7 +696,7 @@ static void draw_main_ui(void) {
     int right_edge = SCREEN_W - PAD_X;
     gfx_text_right(right_edge, PAD_Y + 25, clk, 26.0f, COL_WHITE, 1);
     gfx_rounded_rect(right_edge - 178, PAD_Y + 2, 82, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
-    gfx_text_center(right_edge - 137, PAD_Y + 21, "v6.9.10", 13.5f, COL_WHITE, 1);
+    gfx_text_center(right_edge - 137, PAD_Y + 21, "v7.0.1", 13.5f, COL_WHITE, 1);
 
     /* Baris 1 Header (realtime): CPU, RSX, FAN %, Play Time, Total Nyala & Mati Paksa */
     uint32_t up_sec = (g_start_ms > 0) ? (uint32_t)((now_ms() - g_start_ms) / 1000ULL) : 0;
@@ -1084,16 +1093,17 @@ static void draw_main_ui(void) {
 
         char sz[32], info[128];
         format_bytes_str(g_pkg_total_sz, sz, sizeof(sz));
-        if (g_pkg_count > 1) snprintf(info, sizeof(info), "Auto-Queue %d PKG parts  |  Total: %s", g_pkg_count, sz);
-        else                 snprintf(info, sizeof(info), "Auto-install on XMB  |  Total: %s", sz);
+        if (g_pkg_count > 1) snprintf(info, sizeof(info), "Instal langsung %d file PKG ke HDD0  |  Total: %s", g_pkg_count, sz);
+        else                 snprintf(info, sizeof(info), "Instal langsung cepat ke HDD0  |  Total: %s", sz);
         gfx_text_center(ox + ow / 2, oy + 142, info, 16.0f, COL_SILVER, 0);
+        gfx_text_center(ox + ow / 2, oy + 170, "Ekstrak langsung dalam aplikasi (~20 MB/dtk) + siapkan ikon XMB", 14.0f, 0xFF88D8FF, 0);
 
-        /* Tombol Install / Cancel */
-        gfx_rounded_rect(ox + 90,  oy + 210, 220, 50, 14, g_modal_btn == 0 ? COL_WHITE : COL_DARK_GRAY, COL_WHITE, 1);
-        gfx_text_center(ox + 200, oy + 242, "Install", 19.0f, g_modal_btn == 0 ? COL_BLACK : COL_WHITE, 1);
+        /* Tombol Mulai Instal / Batal */
+        gfx_rounded_rect(ox + 70,  oy + 214, 250, 50, 14, g_modal_btn == 0 ? COL_WHITE : COL_DARK_GRAY, COL_WHITE, 1);
+        gfx_text_center(ox + 195, oy + 246, "Mulai Instal", 19.0f, g_modal_btn == 0 ? COL_BLACK : COL_WHITE, 1);
 
-        gfx_rounded_rect(ox + 350, oy + 210, 220, 50, 14, g_modal_btn == 1 ? COL_WHITE : COL_DARK_GRAY, COL_WHITE, 1);
-        gfx_text_center(ox + 460, oy + 242, "Cancel", 19.0f, g_modal_btn == 1 ? COL_BLACK : COL_WHITE, 1);
+        gfx_rounded_rect(ox + 350, oy + 214, 240, 50, 14, g_modal_btn == 1 ? COL_WHITE : COL_DARK_GRAY, COL_WHITE, 1);
+        gfx_text_center(ox + 470, oy + 246, "Batal", 19.0f, g_modal_btn == 1 ? COL_BLACK : COL_WHITE, 1);
     }
 
     /* --- MODAL 4: READY TO INSTALL (EXIT TO XMB / STAY HERE) --- */
@@ -1544,6 +1554,70 @@ static void draw_main_ui(void) {
         gfx_text_ttf(ox + ow - 110, fy_j + 20, "Tutup", 16.0f, COL_LIGHT, 1);
     }
 
+    /* --- MODAL 14: DIRECT PKG INSTALL RESULT SUMMARY --- */
+    if (g_focus == 14) {
+        gfx_blend_rect(0, 0, SCREEN_W, SCREEN_H, COL_BLACK, 180);
+        int ox = 150, oy = 104, ow = 980, oh = 516;
+        gfx_rounded_rect(ox, oy, ow, oh, 20, 0xFF0E1422, COL_WHITE, 2);
+
+        char hdr[96];
+        snprintf(hdr, sizeof(hdr), "Selesai: %d berhasil, %d gagal", g_pkg_summary.ok_count, g_pkg_summary.fail_count);
+        gfx_text_ttf(ox + 34, oy + 50, hdr, 27.0f, g_pkg_summary.fail_count == 0 ? 0xFF4ADE80 : 0xFFFACC15, 1);
+
+        char tot_sz[32], tot_tm[32], avg_str[128];
+        format_bytes_str(g_pkg_summary.total_bytes, tot_sz, sizeof(tot_sz));
+        format_duration_str(g_pkg_summary.total_sec, tot_tm, sizeof(tot_tm));
+        snprintf(avg_str, sizeof(avg_str), "Rata-rata %.1f MB/dtk  |  Total: %s  |  Waktu: %s",
+                 g_pkg_summary.avg_mbps, tot_sz, tot_tm);
+        gfx_text_ttf(ox + 34, oy + 80, avg_str, 16.0f, 0xFF93C5FD, 1);
+
+        /* Daftar hasil setiap PKG (maksimal 7 baris tampil, bisa scroll UP/DOWN) */
+        int vis = 7;
+        int ly_p = oy + 104;
+        for (int r = 0; r < vis && (g_pkg_res_scroll + r) < g_pkg_summary.count; r++) {
+            const PkgInstallResultItem *it = &g_pkg_summary.items[g_pkg_res_scroll + r];
+            int ry = ly_p + r * 36;
+            gfx_rounded_rect(ox + 30, ry, ow - 60, 32, 8, 0xFF162036, 0xFF2B3A5A, 1);
+            char nm[72];
+            snprintf(nm, sizeof(nm), "%.64s", it->name);
+            gfx_text_ttf(ox + 44, ry + 22, nm, 15.0f, COL_WHITE, 0);
+            if (it->ok) {
+                gfx_text_right(ox + ow - 44, ry + 22, "Berhasil", 15.0f, 0xFF4ADE80, 1);
+            } else {
+                char em[64];
+                snprintf(em, sizeof(em), "Gagal: %.40s", it->err_msg[0] ? it->err_msg : "Error");
+                gfx_text_right(ox + ow - 44, ry + 22, em, 14.0f, 0xFFF87171, 1);
+            }
+        }
+        if (g_pkg_summary.count > vis) {
+            char sc_hint[64];
+            snprintf(sc_hint, sizeof(sc_hint), "Menampilkan %d-%d dari %d (Atas/Bawah untuk scroll)",
+                     g_pkg_res_scroll + 1,
+                     (g_pkg_res_scroll + vis < g_pkg_summary.count) ? (g_pkg_res_scroll + vis) : g_pkg_summary.count,
+                     g_pkg_summary.count);
+            gfx_text_center(ox + ow / 2, oy + 374, sc_hint, 13.5f, COL_SILVER, 0);
+        }
+
+        char note[144];
+        if (g_pkg_summary.micro_queued > 0) {
+            snprintf(note, sizeof(note), "Ikon XMB disiapkan (%d micro-PKG 1 dtk). Keluar ke XMB atau Rebuild Database jika ikon belum muncul.",
+                     g_pkg_summary.micro_queued);
+        } else {
+            snprintf(note, sizeof(note), "Instalasi selesai! Keluar ke XMB atau pilih Rebuild Database jika ikon belum muncul.");
+        }
+        gfx_text_center(ox + ow / 2, oy + 404, note, 14.5f, COL_SILVER, 0);
+
+        /* 3 tombol aksi: Tutup (OK) | Keluar ke XMB | Rebuild Database */
+        int bw = 270, gap = 24, bx0 = ox + (ow - (bw * 3 + gap * 2)) / 2, by = oy + 434;
+        const char *blbls[3] = { "Tutup (OK)", "Keluar ke XMB", "Rebuild Database" };
+        for (int b = 0; b < 3; b++) {
+            int bx = bx0 + b * (bw + gap);
+            int sel = (g_modal_btn == b);
+            gfx_rounded_rect(bx, by, bw, 48, 12, sel ? COL_WHITE : COL_DARK_GRAY, COL_WHITE, 1);
+            gfx_text_center(bx + bw / 2, by + 31, blbls[b], 17.5f, sel ? COL_BLACK : COL_WHITE, 1);
+        }
+    }
+
     /* --- BOTTOM LEGEND --- */
     int ly = 666;
     const char *x_lbl = g_games_mode ? "Hapus" : (g_saves_mode ? "Resign" : ((g_entry_count > 0 && has_ext(g_entries[g_entry_cur].name, ".pkg")) ? "Instal" : "Buka"));
@@ -1719,6 +1793,14 @@ static void render_copy_modal(const CopyProgress *prog, void *userdata) {
                  s_tc, prog->current_index, prog->total_files, prog->speed_mbps, eta);
     }
     gfx_text_center(ox + ow / 2, oy + 304, tot_stats, 17.5f, COL_SILVER, 1);
+
+    uint64_t tnow_el = now_ms();
+    uint32_t el_copy_sec = (g_copy_batch_start_ms > 0 && tnow_el >= g_copy_batch_start_ms)
+                           ? (uint32_t)((tnow_el - g_copy_batch_start_ms) / 1000ULL) : 0U;
+    char el_copy_str[32], el_copy_line[64];
+    format_duration_str(el_copy_sec, el_copy_str, sizeof(el_copy_str));
+    snprintf(el_copy_line, sizeof(el_copy_line), "Waktu berjalan: %s", el_copy_str);
+    gfx_text_center(ox + ow / 2, oy + 334, el_copy_line, 15.5f, 0xFF7DD3FC, 1);
 
     /* Tombol (X) Pause / Lanjut  dan  (O) Cancel */
     gfx_ps_btn(ox + ow / 2 - 140, oy + 378, 13, PS_BTN_CROSS, COL_WHITE, COL_BLACK);
@@ -2343,22 +2425,166 @@ static void prepare_pkg_install_dialog(int multi_mode) {
     }
 }
 
-static void execute_pkg_queue(void) {
-    char err[256] = "";
-    for (int i = 0; i < g_pkg_count; i++) {
-        char sub[64];
-        snprintf(sub, sizeof(sub), "Menyiapkan PKG %d dari %d ke antrean XMB...", i + 1, g_pkg_count);
-        show_busy_modal("Preparing PKG...", sub, g_pkg_names[i], ((i + 1) * 100) / g_pkg_count);
+static void render_pkg_install_modal(const PkgInstallProgress *prog, void *userdata) {
+    (void)userdata;
+    if (prog) g_last_pkg_prog = *prog;
+    if (!g_copy_bg_drawn) {
+        draw_main_ui();
+        gfx_blend_rect(0, 0, SCREEN_W, SCREEN_H, COL_BLACK, 175);
+        g_copy_bg_drawn = 1;
+    }
 
-        int rc = fs_queue_pkg_for_xmb(g_pkg_paths[i], g_pkg_names[i], render_copy_modal, check_pad_cancel, NULL, err, sizeof(err));
-        if (rc != 0) {
-            snprintf(g_err_modal_msg, sizeof(g_err_modal_msg), "Gagal antre PKG (%d): %s", rc, err[0] ? err : "I/O Error");
+    int ox = 160, oy = 118, ow = 960, oh = 484;
+    gfx_rounded_rect(ox, oy, ow, oh, 22, 0xFF101828, COL_WHITE, 2);
+
+    /* Header: Memasang PKG... (kiri) | PKG X dari Y (kanan) */
+    gfx_text_ttf(ox + 36, oy + 52, g_copy_paused ? "PAUSED (Memasang PKG)" : "Memasang PKG...", 28.0f,
+                 g_copy_paused ? 0xFFFACC15 : COL_WHITE, 1);
+    char badge[48];
+    snprintf(badge, sizeof(badge), "PKG %d dari %d", prog->pkg_index, prog->pkg_total);
+    gfx_rounded_rect(ox + ow - 200, oy + 24, 166, 36, 12, 0xFF1D3557, 0xFF60A5FA, 1);
+    gfx_text_center(ox + ow - 117, oy + 48, badge, 16.5f, COL_WHITE, 1);
+
+    /* Nama PKG saat ini + path file internal yang sedang diekstrak */
+    char pnm[84], ent[96];
+    snprintf(pnm, sizeof(pnm), "%.76s", prog->pkg_name);
+    snprintf(ent, sizeof(ent), "%.88s", prog->cur_entry);
+    gfx_text_ttf(ox + 36, oy + 98, pnm, 20.0f, COL_WHITE, 1);
+    gfx_text_ttf(ox + 36, oy + 126, ent, 15.0f, COL_SILVER, 0);
+
+    /* Progress Bar 1: PKG saat ini */
+    int bx = ox + 36, bw = ow - 72;
+    int pct1 = calc_percent_u64(prog->pkg_copied, prog->pkg_size);
+    gfx_rounded_rect(bx, oy + 148, bw, 22, 11, 0xFF1E293B, 0xFF475569, 1);
+    int fw1 = (bw * pct1) / 100;
+    if (fw1 > 10) gfx_rounded_rect(bx, oy + 148, fw1, 22, 11, 0xFF38BDF8, 0, 0);
+
+    char pc1[24], pt1[24], l1[96];
+    format_bytes_str(prog->pkg_copied, pc1, sizeof(pc1));
+    format_bytes_str(prog->pkg_size, pt1, sizeof(pt1));
+    snprintf(l1, sizeof(l1), "%d%%   %s / %s", pct1, pc1, pt1);
+    gfx_text_ttf(bx, oy + 196, l1, 18.0f, COL_WHITE, 1);
+
+    /* Progress Bar 2: Total Antrian */
+    int pct2 = calc_percent_u64(prog->queue_copied, prog->queue_total);
+    char qc[24], qt[24], l2[112];
+    format_bytes_str(prog->queue_copied, qc, sizeof(qc));
+    format_bytes_str(prog->queue_total, qt, sizeof(qt));
+    snprintf(l2, sizeof(l2), "Total antrian (%d%%): %s / %s", pct2, qc, qt);
+    gfx_text_ttf(bx, oy + 232, l2, 16.0f, 0xFFCBD5E1, 1);
+    gfx_rounded_rect(bx, oy + 244, bw, 18, 9, 0xFF1E293B, 0xFF475569, 1);
+    int fw2 = (bw * pct2) / 100;
+    if (fw2 > 10) gfx_rounded_rect(bx, oy + 244, fw2, 18, 9, 0xFF4ADE80, 0, 0);
+
+    /* Kotak Kecepatan, Estimasi Sisa Waktu, & Antrian Berikutnya */
+    gfx_rounded_rect(bx, oy + 282, bw, 116, 14, 0xFF162036, 0xFF334155, 1);
+    uint32_t eta = prog->eta_seconds;
+    uint32_t eh = eta / 3600U, em = (eta % 3600U) / 60U, es = eta % 60U;
+    char el_str[32], eta_str[48], spd_line[160];
+    format_duration_str(prog->elapsed_seconds, el_str, sizeof(el_str));
+    if (eta > 0 && eta < 86400U * 7U) {
+        if (eh > 0) snprintf(eta_str, sizeof(eta_str), "Sisa %u jam %u mnt %u dtk", eh, em, es);
+        else        snprintf(eta_str, sizeof(eta_str), "Sisa %u mnt %u dtk", em, es);
+        snprintf(spd_line, sizeof(spd_line), "%.1f MB/dtk  |  Berjalan: %s  |  %s",
+                 prog->speed_mbps, el_str, eta_str);
+    } else {
+        snprintf(spd_line, sizeof(spd_line), "%.1f MB/dtk  |  Berjalan: %s  |  Menghitung sisa waktu...",
+                 prog->speed_mbps, el_str);
+    }
+    gfx_text_ttf(bx + 20, oy + 314, spd_line, 17.0f, 0xFF7DD3FC, 1);
+
+    if (prog->next_pkg_name[0]) {
+        char nxt[112];
+        snprintf(nxt, sizeof(nxt), "Berikutnya: %.82s", prog->next_pkg_name);
+        gfx_text_ttf(bx + 20, oy + 346, nxt, 15.0f, COL_SILVER, 0);
+    } else {
+        gfx_text_ttf(bx + 20, oy + 346, "Berikutnya: - (PKG terakhir dalam antrian)", 15.0f, COL_SILVER, 0);
+    }
+    gfx_text_ttf(bx + 20, oy + 378, "Jangan matikan PS3 atau cabut USB selama proses pemasangan.", 14.5f, 0xFFFCA5A5, 0);
+
+    /* Tombol Pause (X) & Batalkan (O) */
+    gfx_ps_btn(ox + ow / 2 - 150, oy + 438, 13, PS_BTN_CROSS, COL_DARK_GRAY, COL_WHITE);
+    gfx_text_ttf(ox + ow / 2 - 128, oy + 445, g_copy_paused ? "Lanjut" : "Pause", 19.0f, COL_WHITE, 1);
+
+    gfx_ps_btn(ox + ow / 2 + 40, oy + 438, 13, PS_BTN_CIRCLE, COL_DARK_GRAY, COL_WHITE);
+    gfx_text_ttf(ox + ow / 2 + 62, oy + 445, "Batalkan", 19.0f, COL_WHITE, 1);
+
+    gfx_flip();
+}
+
+static int check_pkg_pad_cancel(void *userdata) {
+    (void)userdata;
+    padInfo pi; padData pd;
+    memset(&pi, 0, sizeof(pi));
+    memset(&pd, 0, sizeof(pd));
+    ioPadGetInfo(&pi);
+    if (pi.status[0]) {
+        ioPadGetData(0, &pd);
+        if (pd.len > 0 && pd.BTN_CIRCLE) return 1;
+        if (pd.len > 0 && pd.BTN_CROSS) {
+            g_copy_paused = 1;
+            render_pkg_install_modal(&g_last_pkg_prog, NULL);
+            int prev_x = 1;
+            while (g_running && g_copy_paused) {
+                sysUtilCheckCallback();
+                memset(&pi, 0, sizeof(pi));
+                memset(&pd, 0, sizeof(pd));
+                ioPadGetInfo(&pi);
+                if (!g_xmb_open && pi.status[0]) {
+                    ioPadGetData(0, &pd);
+                    if (pd.len > 0) {
+                        if (pd.BTN_CIRCLE) { g_copy_paused = 0; return 1; }
+                        if (pd.BTN_CROSS && !prev_x) { g_copy_paused = 0; break; }
+                        prev_x = pd.BTN_CROSS ? 1 : 0;
+                    }
+                }
+                gfx_flip_idle();
+            }
+            g_copy_paused = 0;
+            render_pkg_install_modal(&g_last_pkg_prog, NULL);
+        }
+    }
+    return !g_running;
+}
+
+static void execute_pkg_queue(void) {
+    if (g_pkg_count <= 0) return;
+
+    /* Cek kecukupan sisa ruang HDD0 sebelum ekstraksi */
+    uint64_t hfree = 0;
+    if (fs_get_disk_space("/dev_hdd0/", NULL, &hfree) == 0 && hfree > 0) {
+        uint64_t margin = 100ULL * 1024ULL * 1024ULL;
+        if (g_pkg_total_sz + margin > hfree) {
+            char sn[24], sf[24];
+            format_bytes_str(g_pkg_total_sz, sn, sizeof(sn));
+            format_bytes_str(hfree, sf, sizeof(sf));
+            snprintf(g_err_modal_msg, sizeof(g_err_modal_msg),
+                     "HDD0 tidak cukup! Butuh %s, sisa HDD0 hanya %s.", sn, sf);
             g_focus = 5;
             return;
         }
     }
-    g_modal_btn = 0;
-    g_focus = 4; /* Ready to install -> Exit to XMB / Stay here */
+
+    g_copy_bg_drawn = 0;
+    g_copy_paused   = 0;
+    memset(&g_pkg_summary, 0, sizeof(g_pkg_summary));
+    int rc = pkg_install_queue_direct(g_pkg_paths, g_pkg_names, g_pkg_count, "/dev_hdd0",
+                                      render_pkg_install_modal, check_pkg_pad_cancel, NULL, &g_pkg_summary);
+
+    for (int i = 0; i < g_entry_count; i++) g_entries[i].selected = 0;
+
+    if (rc == 1) {
+        snprintf(g_toast, sizeof(g_toast), "Instalasi PKG dibatalkan oleh pengguna.");
+        g_focus = 0;
+    } else if (rc == 0) {
+        g_pkg_res_scroll = 0;
+        g_modal_btn = 0;
+        g_focus = 14;
+    } else {
+        snprintf(g_err_modal_msg, sizeof(g_err_modal_msg), "Gagal memulai instalasi PKG (kode %d).", rc);
+        g_focus = 5;
+    }
+    reload_files();
 }
 
 static void prepare_delete_installed_games(void) {
@@ -2908,7 +3134,18 @@ int main(int argc, char *argv[]) {
             dirty = 1;
             if (p & (1 << 8)) { g_running = 0; break; }
 
-            if (g_focus == 13) {
+            if (g_focus == 14) {
+                if ((p & (1 << 0)) && g_pkg_res_scroll > 0) g_pkg_res_scroll--;
+                if ((p & (1 << 1)) && g_pkg_res_scroll + 7 < g_pkg_summary.count) g_pkg_res_scroll++;
+                if (p & (1 << 10)) g_modal_btn = (g_modal_btn + 2) % 3;
+                if (p & (1 << 11)) g_modal_btn = (g_modal_btn + 1) % 3;
+                if (p & (1 << 2)) {
+                    if (g_modal_btn == 0) g_focus = 0;
+                    else if (g_modal_btn == 1) { g_running = 0; break; }
+                    else { g_modal_btn = 0; g_focus = 8; } /* Rebuild Database */
+                }
+                if (p & (1 << 3)) g_focus = 0;
+            } else if (g_focus == 13) {
                 int jstep = fast_scroll ? 7 : 1;
                 if ((p & (1 << 0)) && g_junk_count > 0) {
                     if (g_junk_cur == 0 && (fresh_p & (1 << 0))) {
