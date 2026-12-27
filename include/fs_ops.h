@@ -86,6 +86,7 @@ int  fs_get_exfat_count(void);
 const char *fs_get_exfat_name(int index);
 int  fs_is_exfat_path(const char *path);
 int  fs_exfat_resolve_path(const char *path, char *ff_out, size_t out_len);
+void fs_get_usb_diag(char *out, size_t out_len);
 
 int  fs_list_dir(const char *path, FileEntry *entries, int max_entries);
 int  fs_mkdir_p(const char *path);

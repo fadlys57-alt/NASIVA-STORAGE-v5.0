@@ -603,9 +603,10 @@ static void add_device(const char *label, const char *tag, const char *path, int
 static void rebuild_devices(int rescan_ntfs) {
     if (rescan_ntfs) {
         g_ejected_fat32_mask = 0;
-        /* Probe exFAT lebih dulu lalu tutup port non-exFAT, baru mount NTFS agar handle USB libntfs tidak terganggu */
-        fs_exfat_mount_all();
+        /* Lepas mount lama, lalu mount NTFS lebih dulu (murni seperti v5.0), baru probe exFAT jika ada port lain */
+        fs_exfat_unmount_all();
         fs_ntfs_mount_all();
+        fs_exfat_mount_all();
     }
     g_dev_count = 0;
     g_usb_mask = probe_usb_mask();
@@ -708,7 +709,7 @@ static void draw_main_ui(void) {
     int right_edge = SCREEN_W - PAD_X;
     gfx_text_right(right_edge, PAD_Y + 25, clk, 26.0f, COL_WHITE, 1);
     gfx_rounded_rect(right_edge - 178, PAD_Y + 2, 82, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
-    gfx_text_center(right_edge - 137, PAD_Y + 21, "v7.1.5", 13.5f, COL_WHITE, 1);
+    gfx_text_center(right_edge - 137, PAD_Y + 21, "v7.1.6", 13.5f, COL_WHITE, 1);
 
     /* Baris 1 Header (realtime): CPU, RSX, FAN %, Play Time, Total Nyala & Mati Paksa */
     uint32_t up_sec = (g_start_ms > 0) ? (uint32_t)((now_ms() - g_start_ms) / 1000ULL) : 0;
@@ -1876,8 +1877,14 @@ static void do_refresh_devices(void) {
     show_busy_modal("Scanning Devices...", "Mendeteksi HDD USB, NTFS & exFAT/GPT...", "Mohon tunggu 1-2 detik...", -1);
     rebuild_devices(1);
     refresh_usb_header_status();
-    snprintf(g_toast, sizeof(g_toast), "Devices diperbarui! NTFS: %d, exFAT: %d.",
-             fs_get_ntfs_count(), fs_get_exfat_count());
+    if (fs_get_ntfs_count() == 0 && fs_get_exfat_count() == 0) {
+        char diag[96];
+        fs_get_usb_diag(diag, sizeof(diag));
+        snprintf(g_toast, sizeof(g_toast), "NTFS: 0, exFAT: 0 | %s", diag);
+    } else {
+        snprintf(g_toast, sizeof(g_toast), "Devices diperbarui! NTFS: %d, exFAT: %d.",
+                 fs_get_ntfs_count(), fs_get_exfat_count());
+    }
     if (!fs_path_exists(g_cur_path) && g_dev_count > 0) {
         strncpy(g_cur_path, g_devices[0].path, sizeof(g_cur_path) - 1);
     }

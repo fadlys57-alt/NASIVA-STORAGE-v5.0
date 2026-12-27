@@ -230,35 +230,32 @@ static double get_time_sec(void) {
     return (double)tv.tv_sec + ((double)tv.tv_usec / 1e6);
 }
 
+static int g_ntfs_last_rc = 0;
+
 int fs_ntfs_mount_all(void) {
 #ifdef USE_NTFS
     fs_ntfs_unmount_all();
-    /* Coba mount Read-Write lebih dulu; jika ditolak (dirty bit / Fast Startup Windows),
-     * langsung fallback ke mode READ-ONLY (seperti mmCM PFS Driver) + retry spin-up! */
-    static const unsigned int retry_delays_us[2] = { 0U, 750000U };
-    for (int attempt = 0; attempt < 2; attempt++) {
-        if (retry_delays_us[attempt] > 0U) {
-            usleep(retry_delays_us[attempt]);
-        }
-        g_ntfs_count = ntfsMountAll(&g_ntfs_mounts, NTFS_DEFAULT | NTFS_RECOVER);
-        if (g_ntfs_count > 0) {
-            return g_ntfs_count;
-        }
-        if (g_ntfs_mounts) { free(g_ntfs_mounts); g_ntfs_mounts = NULL; }
-        g_ntfs_count = 0;
-
-        /* Fallback otomatis Read-Only ala mmCM agar partisi dirty/hibernated tetap terbaca! */
-#ifdef NTFS_FORCE
-        g_ntfs_count = ntfsMountAll(&g_ntfs_mounts, NTFS_DEFAULT | NTFS_RECOVER | NTFS_READ_ONLY | NTFS_FORCE);
-#else
-        g_ntfs_count = ntfsMountAll(&g_ntfs_mounts, NTFS_DEFAULT | NTFS_RECOVER | NTFS_READ_ONLY);
-#endif
-        if (g_ntfs_count > 0) {
-            return g_ntfs_count;
-        }
-        if (g_ntfs_mounts) { free(g_ntfs_mounts); g_ntfs_mounts = NULL; }
-        g_ntfs_count = 0;
+    g_ntfs_last_rc = 0;
+    /* Prioritaskan mount standar v5.0 (RW) terlebih dahulu tanpa diganggu driver lain,
+     * lalu fallback otomatis ke READ-ONLY jika partisi dirty/Fast Startup Windows. */
+    int rc = ntfsMountAll(&g_ntfs_mounts, NTFS_DEFAULT | NTFS_RECOVER);
+    g_ntfs_last_rc = rc;
+    if (rc > 0) {
+        g_ntfs_count = rc;
+        return g_ntfs_count;
     }
+    if (g_ntfs_mounts) { free(g_ntfs_mounts); g_ntfs_mounts = NULL; }
+    g_ntfs_count = 0;
+
+    usleep(500000U);
+    rc = ntfsMountAll(&g_ntfs_mounts, NTFS_DEFAULT | NTFS_RECOVER | NTFS_READ_ONLY);
+    g_ntfs_last_rc = rc;
+    if (rc > 0) {
+        g_ntfs_count = rc;
+        return g_ntfs_count;
+    }
+    if (g_ntfs_mounts) { free(g_ntfs_mounts); g_ntfs_mounts = NULL; }
+    g_ntfs_count = 0;
     return 0;
 #else
     return 0;
@@ -425,41 +422,112 @@ int fs_exfat_unmount_one(const char *mount_name) {
     return -1;
 }
 
+static int lv2_count_usb_storage(void) {
+#ifdef __lv2ppu__
+    int n = 0;
+    uint8_t devinfo[128] __attribute__((aligned(16)));
+    for (int port = 0; port < MAX_EXFAT_MOUNTS; port++) {
+        memset(devinfo, 0, sizeof(devinfo));
+        lv2syscall2(609, exfat_usb_dev_id(port), (u64)devinfo);
+        if ((s32)p1 == 0) n++;
+    }
+    return n;
+#else
+    return 0;
+#endif
+}
+
 int fs_exfat_mount_all(void) {
 #if defined(USE_EXFAT) && defined(__lv2ppu__)
     fs_exfat_unmount_all();
+    /* Jika NTFS sudah ter-mount dan hanya ada <= 1 perangkat USB aktif,
+     * jangan sentuh handle sys_storage agar koneksi libntfs_ext tetap 100% stabil! */
+    if (fs_get_ntfs_count() > 0 && lv2_count_usb_storage() <= 1) {
+        return 0;
+    }
     if (!g_fflib_ready) {
         fflib_init();
         g_fflib_ready = 1;
     }
-    for (int attempt = 0; attempt < 1; attempt++) {
-        for (int port = 0; port < MAX_EXFAT_MOUNTS && g_exfat_count < MAX_EXFAT_MOUNTS; port++) {
-            /* Lewati port yang sudah di-mount native FAT32 (/dev_usb00x) agar tidak duplikat */
-            char fat_p[24];
-            snprintf(fat_p, sizeof(fat_p), "/dev_usb00%d", port);
-            sysFSStat fst;
-            if (sysLv2FsStat(fat_p, &fst) == 0) continue;
+    for (int port = 0; port < MAX_EXFAT_MOUNTS && g_exfat_count < MAX_EXFAT_MOUNTS; port++) {
+        /* Lewati port yang sudah di-mount native FAT32 (/dev_usb00x) agar tidak duplikat */
+        char fat_p[24];
+        snprintf(fat_p, sizeof(fat_p), "/dev_usb00%d", port);
+        sysFSStat fst;
+        if (sysLv2FsStat(fat_p, &fst) == 0) continue;
 
-            if (fflib_attach(port, exfat_usb_dev_id(port), 1) != FR_OK) continue;
-            ExfatMount *m = &g_exfat_mounts[g_exfat_count];
-            memset(m, 0, sizeof(*m));
-            m->port = port;
-            snprintf(m->ff_drv, sizeof(m->ff_drv), "%d:", port);
-            if (f_mount(&m->fs, m->ff_drv, 1) == FR_OK) {
-                /* Terima exFAT (MBR/GPT) maupun FAT32-on-GPT yang tidak di-mount OS PS3 */
-                m->active = 1;
-                snprintf(m->name, sizeof(m->name), "exfat%d", g_exfat_count);
-                g_exfat_count++;
-            } else {
-                f_mount(NULL, m->ff_drv, 0);
-                fflib_detach(port);
-            }
+        /* Cek cepat via syscall 609 (tanpa buka handle) apakah port benar-benar terisi */
+        uint8_t devinfo[128] __attribute__((aligned(16)));
+        memset(devinfo, 0, sizeof(devinfo));
+        {
+            lv2syscall2(609, exfat_usb_dev_id(port), (u64)devinfo);
+            if ((s32)p1 != 0) continue;
         }
-        if (g_exfat_count > 0 || fs_get_ntfs_count() > 0) break;
+
+        if (fflib_attach(port, exfat_usb_dev_id(port), 1) != FR_OK) continue;
+        ExfatMount *m = &g_exfat_mounts[g_exfat_count];
+        memset(m, 0, sizeof(*m));
+        m->port = port;
+        snprintf(m->ff_drv, sizeof(m->ff_drv), "%d:", port);
+        if (f_mount(&m->fs, m->ff_drv, 1) == FR_OK) {
+            /* Terima exFAT (MBR/GPT) maupun FAT32-on-GPT yang tidak di-mount OS PS3 */
+            m->active = 1;
+            snprintf(m->name, sizeof(m->name), "exfat%d", g_exfat_count);
+            g_exfat_count++;
+        } else {
+            f_mount(NULL, m->ff_drv, 0);
+            fflib_detach(port);
+        }
     }
     return g_exfat_count;
 #else
     return 0;
+#endif
+}
+
+void fs_get_usb_diag(char *out, size_t out_len) {
+    if (!out || out_len == 0) return;
+    out[0] = '\0';
+#ifdef __lv2ppu__
+    uint8_t devinfo[128] __attribute__((aligned(16)));
+    uint8_t sec0[4096] __attribute__((aligned(16)));
+    for (int port = 0; port < MAX_EXFAT_MOUNTS; port++) {
+        uint64_t dev_id = exfat_usb_dev_id(port);
+        memset(devinfo, 0, sizeof(devinfo));
+        lv2syscall2(609, dev_id, (u64)devinfo);
+        if ((s32)p1 != 0) continue;
+
+        uint32_t sec_sz = 512;
+        memcpy(&sec_sz, devinfo + 0x30, 4);
+        u32 h = 0;
+        s32 rc_open = -1;
+        { lv2syscall4(600, dev_id, 0, (u64)&h, 0); rc_open = (s32)p1; }
+        if (rc_open != 0) {
+            snprintf(out, out_len, "USB%d: %uB open=%d ntfs=%d", port, (unsigned)sec_sz, (int)rc_open, g_ntfs_last_rc);
+            return;
+        }
+        memset(sec0, 0, sizeof(sec0));
+        u32 nr = 0;
+        s32 rc_rd = -1;
+        { lv2syscall7(602, h, 0, 0, 1, (u64)sec0, (u64)&nr, 0); rc_rd = (s32)p1; }
+        { lv2syscall1(601, h); }
+        if (rc_rd != 0 || nr == 0) {
+            snprintf(out, out_len, "USB%d: %uB rd=%d ntfs=%d", port, (unsigned)sec_sz, (int)rc_rd, g_ntfs_last_rc);
+            return;
+        }
+        uint8_t ptype = 0;
+        for (int e = 0; e < 4; e++) {
+            uint8_t t = sec0[446 + e * 16 + 4];
+            if (t != 0) { ptype = t; break; }
+        }
+        int sig_ok = (sec0[510] == 0x55 && sec0[511] == 0xAA);
+        snprintf(out, out_len, "USB%d: %uB %s p=%02X ntfs=%d",
+                 port, (unsigned)sec_sz, sig_ok ? "MBR" : "RAW", (unsigned)ptype, g_ntfs_last_rc);
+        return;
+    }
+    snprintf(out, out_len, "LV2 USB: tidak terdeteksi (ntfs=%d)", g_ntfs_last_rc);
+#else
+    snprintf(out, out_len, "ntfs=%d", g_ntfs_last_rc);
 #endif
 }
 
