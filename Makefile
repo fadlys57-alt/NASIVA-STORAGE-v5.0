@@ -75,6 +75,7 @@ pkg: $(BUILD)
 	@if [ -f logo.png ]; then cp logo.png pkg/USRDIR/logo.png; fi
 	@if [ -f bg.png ]; then cp bg.png pkg/USRDIR/bg.png; fi
 	@if [ -f wm_overlay.png ]; then cp wm_overlay.png pkg/USRDIR/wm_overlay.png; fi
+	@if [ -f del_icon.png ]; then cp del_icon.png pkg/USRDIR/del_icon.png; fi
 	@cp fonts/DejaVuSans.ttf pkg/USRDIR/fonts/DejaVuSans.ttf
 	@cp fonts/DejaVuSans-Bold.ttf pkg/USRDIR/fonts/DejaVuSans-Bold.ttf
 	@if [ -f games.conf ]; then cp games.conf pkg/USRDIR/games.conf; fi

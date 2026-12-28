@@ -731,7 +731,7 @@ static void draw_main_ui(void) {
     int right_edge = SCREEN_W - PAD_X;
     gfx_text_right(right_edge, PAD_Y + 25, clk, 26.0f, COL_WHITE, 1);
     gfx_rounded_rect(right_edge - 178, PAD_Y + 2, 82, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
-    gfx_text_center(right_edge - 137, PAD_Y + 21, "v7.3.4", 13.5f, COL_WHITE, 1);
+    gfx_text_center(right_edge - 137, PAD_Y + 21, "v7.3.7", 13.5f, COL_WHITE, 1);
 
     /* Baris 1 Header (realtime): CPU, RSX, FAN %, Play Time, Total Nyala & Mati Paksa */
     uint32_t up_sec = (g_start_ms > 0) ? (uint32_t)((now_ms() - g_start_ms) / 1000ULL) : 0;
@@ -1612,7 +1612,7 @@ static void draw_main_ui(void) {
         if (g_del_done_xmb_count > 0) {
             gfx_text_ttf(ox + 50, oy + 148, "Mode Hapus Cepat XMB Aktif (Tanpa Rebuild Database):", 16.5f, 0xFFFACC15, 1);
             gfx_text_ttf(ox + 50, oy + 178, "- Seluruh file berat game (USRDIR) sudah dihapus penuh.", 15.5f, COL_WHITE, 0);
-            gfx_text_ttf(ox + 50, oy + 206, "- PARAM.SFO & ICON0.PNG (~20 KB) disisakan agar ikon XMB tetap valid.", 15.5f, COL_WHITE, 0);
+            gfx_text_ttf(ox + 50, oy + 206, "- Ikon game otomatis berubah jadi MERAH (SUDAH DIHAPUS) agar mudah dicari.", 15.5f, 0xFFF87171, 1);
             gfx_text_ttf(ox + 50, oy + 236, "- Pilih 'Keluar ke XMB', lalu tekan SEGITIGA -> Delete di ikon game (~1 dtk).", 15.5f, 0xFF4ADE80, 1);
         } else {
             gfx_text_ttf(ox + 50, oy + 158, "File game ISO / Folder sudah dihapus permanen dari HDD.", 16.5f, COL_WHITE, 1);
@@ -2770,6 +2770,19 @@ static int smart_delete_xmb_game_dir(const char *dir_path, int *done, int total_
         /* Sudah berupa stub ~20 KB (dihapus kedua kalinya) -> hapus total */
         fs_delete_recursive_cb(dir_path, done, total_del_files, on_delete_progress, NULL);
         return 0;
+    }
+    /* Ganti ICON0.PNG dengan ikon MERAH "SUDAH DIHAPUS" agar langsung mencolok di XMB */
+    size_t dlen = 0;
+    unsigned char *dbuf = fs_read_small_file("/dev_hdd0/game/NASIVA001/USRDIR/del_icon.png", 262144, &dlen);
+    if (dbuf && dlen > 0) {
+        char icon_dst[MAX_PATH_LEN];
+        snprintf(icon_dst, sizeof(icon_dst), "%s/ICON0.PNG", dir_path);
+        FILE *fp = fopen(icon_dst, "wb");
+        if (fp) {
+            fwrite(dbuf, 1, dlen, fp);
+            fclose(fp);
+        }
+        free(dbuf);
     }
     return 1;
 }

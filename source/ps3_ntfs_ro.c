@@ -17,7 +17,7 @@
 #include <sys/file.h>
 #endif
 
-#define NTFSRO_MAX_XFER_BYTES   (256U * 1024U) /* 256 KB per LV2 sys_storage_read (auto-fallback 128KB/64KB) */
+#define NTFSRO_MAX_XFER_BYTES   (512U * 1024U) /* 512 KB per LV2 sys_storage_read (auto-fallback 256/128/64KB) */
 #define NTFSRO_CACHE_SIZE       (512U * 1024U)
 
 typedef struct {
@@ -894,7 +894,7 @@ int64_t ntfsro_read(NtfsRoFile *f, void *buf, size_t len) {
 
         /* Large aligned read (>= 64 KB): read directly into dst without double copy */
         if (len - done >= NTFSRO_CACHE_SIZE) {
-            uint32_t chunk = (len - done > 2048U * 1024U) ? (2048U * 1024U) : (uint32_t)(len - done);
+            uint32_t chunk = (len - done > 4096U * 1024U) ? (4096U * 1024U) : (uint32_t)(len - done);
             if (read_from_runs(v, f->runs, f->run_count, f->pos, chunk, dst + done) != 0) {
                 return (done > 0) ? (int64_t)done : -1;
             }
