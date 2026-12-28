@@ -2034,39 +2034,50 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
         }
 
         /* Kumpulkan SEMUA micro_*.pkg di /dev_hdd0/tmp/nasiva_micro/ (termasuk dari batch sebelumnya!)
-         * lalu tulis /dev_hdd0/onxmb.bat dengan jeda "wait 6" antar game agar semua ikon muncul tanpa bentrok */
+         * lalu tulis /dev_hdd0/onxmb.bat:
+         * - Hapus onxmb.bat langsung di awal dengan /delete.ps3 agar tidak pernah loop saat PS3 restart
+         * - Setelah tiap /install.ps3 + wait 6, hapus micro_*.pkg-nya agar tidak menumpuk di Package Manager
+         * - Di akhir hapus folder /dev_hdd0/tmp/nasiva_micro secara menyeluruh */
         if (has_wmm && micro_queued > 0) {
             FileEntry *ment = (FileEntry *)calloc(64, sizeof(FileEntry));
             int mcnt = ment ? fs_list_dir("/dev_hdd0/tmp/nasiva_micro", ment, 64) : 0;
-            char bat_buf[8192];
-            size_t bat_len = (size_t)snprintf(bat_buf, sizeof(bat_buf), "wait 3\n");
-            int bat_items = 0;
-            for (int i = 0; i < mcnt; i++) {
-                if (ment[i].is_dir) continue;
-                size_t nl = strlen(ment[i].name);
-                if (nl < 5 || strcasecmp(ment[i].name + nl - 4, ".pkg") != 0) continue;
-                int w = snprintf(bat_buf + bat_len, sizeof(bat_buf) - bat_len,
-                                 "/install.ps3/dev_hdd0/tmp/nasiva_micro/%s\nwait 6\n",
-                                 ment[i].name);
-                if (w > 0 && bat_len + (size_t)w < sizeof(bat_buf) - 64) {
-                    bat_len += (size_t)w;
-                    bat_items++;
-                }
-            }
-            free(ment);
-            if (bat_items > 0) {
-                micro_queued = bat_items;
-                int w = snprintf(bat_buf + bat_len, sizeof(bat_buf) - bat_len,
-                                 "del /dev_hdd0/onxmb.bat\n\n");
-                if (w > 0 && bat_len + (size_t)w < sizeof(bat_buf)) {
-                    bat_len += (size_t)w;
-                    PkgFile bf;
-                    if (pf_open_write(&bf, "/dev_hdd0/onxmb.bat") == 0) {
-                        pf_write_all(&bf, (const uint8_t *)bat_buf, bat_len);
-                        pf_close(&bf);
+            const size_t bat_cap = 16384;
+            char *bat_buf = (char *)malloc(bat_cap);
+            if (bat_buf) {
+                size_t bat_len = (size_t)snprintf(bat_buf, bat_cap,
+                                                  "wait 3\n/delete.ps3/dev_hdd0/onxmb.bat\n");
+                int bat_items = 0;
+                for (int i = 0; i < mcnt; i++) {
+                    if (ment[i].is_dir) continue;
+                    size_t nl = strlen(ment[i].name);
+                    if (nl < 5 || strcasecmp(ment[i].name + nl - 4, ".pkg") != 0) continue;
+                    int w = snprintf(bat_buf + bat_len, bat_cap - bat_len,
+                                     "/install.ps3/dev_hdd0/tmp/nasiva_micro/%s\n"
+                                     "wait 6\n"
+                                     "/delete.ps3/dev_hdd0/tmp/nasiva_micro/%s\n",
+                                     ment[i].name, ment[i].name);
+                    if (w > 0 && bat_len + (size_t)w < bat_cap - 128) {
+                        bat_len += (size_t)w;
+                        bat_items++;
                     }
                 }
+                if (bat_items > 0) {
+                    micro_queued = bat_items;
+                    int w = snprintf(bat_buf + bat_len, bat_cap - bat_len,
+                                     "/delete.ps3/dev_hdd0/tmp/nasiva_micro\n"
+                                     "/delete.ps3/dev_hdd0/onxmb.bat\n\n");
+                    if (w > 0 && bat_len + (size_t)w < bat_cap) {
+                        bat_len += (size_t)w;
+                        PkgFile bf;
+                        if (pf_open_write(&bf, "/dev_hdd0/onxmb.bat") == 0) {
+                            pf_write_all(&bf, (const uint8_t *)bat_buf, bat_len);
+                            pf_close(&bf);
+                        }
+                    }
+                }
+                free(bat_buf);
             }
+            free(ment);
         }
     }
 
