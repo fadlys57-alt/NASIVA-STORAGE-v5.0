@@ -29,7 +29,7 @@ typedef struct {
 typedef struct {
     char     name[256];
     char     base_group[128];   /* nama grup file multi-part (mis. GEMBOX PATCH SUMMER 27) */
-    char     title_id[16];
+    char     title_id[64];
     uint64_t size_bytes;
     uint32_t elapsed_sec;
     int      parts_count;

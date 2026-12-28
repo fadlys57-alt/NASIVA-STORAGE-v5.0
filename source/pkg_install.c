@@ -1078,8 +1078,9 @@ static int pkg_watermark_pic1(const char *game_dir) {
 #endif
 }
 
-static int pkg_build_micro_pkg_ex(const char *content_id, const char *game_dir,
-                                  const char *out_pkg_path, uint32_t content_type) {
+static int pkg_build_micro_pkg_ex(const char *content_id, const char *install_dir,
+                                  const char *game_dir, const char *out_pkg_path,
+                                  uint32_t content_type) {
     if (!content_id || !content_id[0] || !game_dir || !out_pkg_path) return -1;
 
     char sfo_path[MAX_PATH_LEN], icon_path[MAX_PATH_LEN], lic_path[MAX_PATH_LEN];
@@ -1126,7 +1127,29 @@ static int pkg_build_micro_pkg_ex(const char *content_id, const char *game_dir,
     }
     uint32_t enc_data_sz = cur_off;
 
-    const uint32_t data_start = 0x140U;
+    /* Cek apakah perlu TLV Tag 6 (InstallDirectory) di MetaHeader (mis. BLJM61357_DATAPACK) */
+    int need_idir_tag = 0;
+    uint32_t idir_val_sz = 0;
+    if (install_dir && install_dir[0]) {
+        char cid_tid[16] = "";
+        if (strlen(content_id) >= 16 && content_id[6] == '-') {
+            memcpy(cid_tid, content_id + 7, 9);
+            cid_tid[9] = '\0';
+        }
+        if (strcasecmp(install_dir, cid_tid) != 0) {
+            size_t ilen = strlen(install_dir);
+            if (ilen >= 4 && ilen <= 48) {
+                need_idir_tag = 1;
+                /* Pad (8 + idir_val_sz) agar kelipatan 16 byte supaya data_start tetap 16-byte aligned */
+                uint32_t raw_need = (uint32_t)(ilen + 1U);
+                uint32_t blk_need = (8U + raw_need + 15U) & ~15U;
+                idir_val_sz = blk_need - 8U;
+            }
+        }
+    }
+    const uint32_t meta_cnt   = need_idir_tag ? 6U : 5U;
+    const uint32_t meta_sz    = 0x40U + (need_idir_tag ? (8U + idir_val_sz) : 0U);
+    const uint32_t data_start = 0xC0U + meta_sz + 0x40U;
     const uint32_t total_sz   = data_start + enc_data_sz + 0x60U;
 
     uint8_t *pkg = (uint8_t *)calloc(1, total_sz);
@@ -1136,7 +1159,7 @@ static int pkg_build_micro_pkg_ex(const char *content_id, const char *game_dir,
     pkg[0] = 0x7F; pkg[1] = 'P'; pkg[2] = 'K'; pkg[3] = 'G';
     wr_be32(pkg + 0x04, 0x00000001U);  /* PS3 Debug PKG */
     wr_be32(pkg + 0x08, 0x000000C0U);  /* pkgInfoOff */
-    wr_be32(pkg + 0x0C, 0x00000005U);  /* meta count = 5 */
+    wr_be32(pkg + 0x0C, meta_cnt);     /* meta count = 5 atau 6 (+InstallDirectory) */
     wr_be32(pkg + 0x10, 0x00000080U);  /* headSize = 0x80 */
     wr_be32(pkg + 0x14, (uint32_t)item_cnt);
     wr_be64(pkg + 0x18, (uint64_t)total_sz);
@@ -1196,20 +1219,27 @@ static int pkg_build_micro_pkg_ex(const char *content_id, const char *game_dir,
     wr_be16(meta + 0x3C, 0x1061U);     /* packagedBy */
     wr_be16(meta + 0x3E, 0U);          /* packageVersion */
 
-    /* 6) Hitung headerSHA (0x80..0x8F) & metaBlockSHA (0x100..0x10F) serta padding terenkripsi (0x90..0xBF, 0x110..0x13F) */
+    if (need_idir_tag) {
+        wr_be32(meta + 0x40, 6U);           /* Tag 6 = InstallDirectory */
+        wr_be32(meta + 0x44, idir_val_sz);
+        memcpy(meta + 0x48, install_dir, strlen(install_dir));
+    }
+
+    /* 6) Hitung headerSHA (0x80..0x8F) & metaBlockSHA (0xC0+meta_sz) serta padding terenkripsi */
+    uint8_t *meta_sha_ptr = pkg + 0xC0U + meta_sz;
     uint8_t h_sha[20], m_sha[20];
-    mbedtls_sha1_ret(pkg,  0x80U, h_sha);
-    mbedtls_sha1_ret(meta, 0x40U, m_sha);
+    mbedtls_sha1_ret(pkg,  0x80U,   h_sha);
+    mbedtls_sha1_ret(meta, meta_sz, m_sha);
     memcpy(pkg + 0x80,  h_sha + 3, 16);
-    memcpy(pkg + 0x100, m_sha + 3, 16);
+    memcpy(meta_sha_ptr, m_sha + 3, 16);
 
     uint8_t m_pad[0x30], h_pad[0x30];
     memset(m_pad, 0, sizeof(m_pad));
-    dbg_crypt_buf(pkg + 0x100, 0ULL, m_pad, sizeof(m_pad));
+    dbg_crypt_buf(meta_sha_ptr, 0ULL, m_pad, sizeof(m_pad));
     memcpy(h_pad, m_pad, sizeof(h_pad));
     dbg_crypt_buf(pkg + 0x80,  0ULL, h_pad, sizeof(h_pad));
-    memcpy(pkg + 0x90,  h_pad, sizeof(h_pad));
-    memcpy(pkg + 0x110, m_pad, sizeof(m_pad));
+    memcpy(pkg + 0x90,        h_pad, sizeof(h_pad));
+    memcpy(meta_sha_ptr + 16, m_pad, sizeof(m_pad));
 
     /* 7) Enkripsi data section (0x140..) dengan Debug SHA-1 CTR */
     PkgCipher c;
@@ -1234,7 +1264,50 @@ static int pkg_build_micro_pkg_ex(const char *content_id, const char *game_dir,
 }
 
 int pkg_build_micro_pkg(const char *content_id, const char *game_dir, const char *out_pkg_path) {
-    return pkg_build_micro_pkg_ex(content_id, game_dir, out_pkg_path, 5U);
+    return pkg_build_micro_pkg_ex(content_id, NULL, game_dir, out_pkg_path, 5U);
+}
+
+/* Baca InstallDirectory dari MetaHeader PKG (TLV Tag 0x06 atau 0x0A, mis. BLJM61357_DATAPACK).
+ * PS3 Package Manager menggunakan field ini untuk folder panjang/khusus di /dev_hdd0/game/<InstallDirectory>/. */
+static int pkg_read_install_dir_meta(PkgFile *pf, uint32_t pkg_info_off, uint32_t meta_count,
+                                     uint64_t data_off, char *out_dir, size_t out_len) {
+    if (!pf || !out_dir || out_len < 16 || meta_count == 0 || meta_count > 32) return -1;
+    if (pkg_info_off < 0x80U || (uint64_t)pkg_info_off >= data_off) return -1;
+    uint64_t avail = data_off - (uint64_t)pkg_info_off;
+    if (avail < 16ULL) return -1;
+    size_t rlen = (avail > 2048ULL) ? 2048U : (size_t)avail;
+    uint8_t mbuf[2048];
+    if (pf_seek(pf, (uint64_t)pkg_info_off) != 0) return -1;
+    ssize_t nr = pf_read_exact(pf, mbuf, rlen);
+    if (nr < 16) return -1;
+
+    size_t pos = 0;
+    for (uint32_t i = 0; i < meta_count && pos + 8U <= (size_t)nr; i++) {
+        uint32_t mtype = rd_be32(mbuf + pos);
+        uint32_t msize = rd_be32(mbuf + pos + 4);
+        pos += 8U;
+        if (msize > (size_t)nr - pos) break;
+        if ((mtype == 6U || mtype == 10U) && msize >= 4U && msize <= 64U) {
+            char cand[64];
+            size_t clen = 0;
+            while (clen < msize && clen + 1 < sizeof(cand) && mbuf[pos + clen] != 0) {
+                cand[clen] = (char)mbuf[pos + clen];
+                clen++;
+            }
+            cand[clen] = '\0';
+            int valid = (clen >= 4 && clen <= 48);
+            for (size_t c = 0; c < clen && valid; c++) {
+                unsigned char ch = (unsigned char)cand[c];
+                if (!(isalnum(ch) || ch == '_' || ch == '-')) valid = 0;
+            }
+            if (valid) {
+                snprintf(out_dir, out_len, "%s", cand);
+                return 0;
+            }
+        }
+        pos += msize;
+    }
+    return -1;
 }
 
 /* =========================================================================
@@ -1691,7 +1764,7 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
     int      overall_cancel = 0;
 
     /* Track unique Title IDs that extracted a PARAM.SFO for 1s micro-PKG XMB registration */
-    char micro_tids[MAX_PKG_QUEUE][16];
+    char micro_tids[MAX_PKG_QUEUE][64];
     char micro_cids[MAX_PKG_QUEUE][40];
     int  micro_cnt = 0;
 
@@ -1740,22 +1813,28 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
             continue;
         }
 
-        uint16_t rev        = rd_be16(hdr + 0x04);
-        int      is_retail  = (rev & 0x8000U) ? 1 : 0;
-        uint32_t item_count = rd_be32(hdr + 0x14);
-        uint64_t data_off   = rd_be64(hdr + 0x20);
-        uint64_t data_sz    = rd_be64(hdr + 0x28);
+        uint16_t rev          = rd_be16(hdr + 0x04);
+        int      is_retail    = (rev & 0x8000U) ? 1 : 0;
+        uint32_t pkg_info_off = rd_be32(hdr + 0x08);
+        uint32_t meta_count   = rd_be32(hdr + 0x0C);
+        uint32_t item_count   = rd_be32(hdr + 0x14);
+        uint64_t data_off     = rd_be64(hdr + 0x20);
+        uint64_t data_sz      = rd_be64(hdr + 0x28);
 
         char content_id[40];
         memcpy(content_id, hdr + 0x30, 36);
         content_id[36] = '\0';
 
-        char title_id[16] = "";
-        if (strlen(content_id) >= 16 && content_id[6] == '-') {
-            memcpy(title_id, content_id + 7, 9);
-            title_id[9] = '\0';
-        } else if (!extract_ps3_title_id(content_id, title_id)) {
-            snprintf(title_id, sizeof(title_id), "PKG%05d", pi + 1);
+        char title_id[64] = "";
+        /* Prioritas #1: InstallDirectory dari MetaHeader PKG (TLV Tag 6/10),
+         * wajib untuk folder panjang/khusus seperti BLJM61357_DATAPACK / BLES02252_DATAPACK! */
+        if (pkg_read_install_dir_meta(&pf, pkg_info_off, meta_count, data_off, title_id, sizeof(title_id)) != 0) {
+            if (strlen(content_id) >= 16 && content_id[6] == '-') {
+                memcpy(title_id, content_id + 7, 9);
+                title_id[9] = '\0';
+            } else if (!extract_ps3_title_id(content_id, title_id)) {
+                snprintf(title_id, sizeof(title_id), "PKG%05d", pi + 1);
+            }
         }
         snprintf(res.title_id, sizeof(res.title_id), "%s", title_id);
 
@@ -2201,12 +2280,12 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
                 if (on_progress) on_progress(&prog, userdata);
             }
 
-            char mpath[MAX_PATH_LEN], mname[64];
+            char mpath[MAX_PATH_LEN], mname[96];
             snprintf(mname, sizeof(mname), "micro_%s.pkg", micro_tids[m]);
             snprintf(mpath, sizeof(mpath), "/dev_hdd0/tmp/nasiva_micro/%s", mname);
             /* HG -> contentType=5 (GameExec, muncul di XMB + simpan LIC.EDAT);
-             * GD -> contentType=4 (GameData, terdaftar di Game Data Utility agar CFW2OFW/Gembox bisa boot!) */
-            if (pkg_build_micro_pkg_ex(micro_cids[m], gdir, mpath, is_gd ? 4U : 5U) == 0) {
+             * GD -> contentType=4 (GameData, terdaftar di Game Data Utility + InstallDirectory tag 6 bila >9 huruf!) */
+            if (pkg_build_micro_pkg_ex(micro_cids[m], micro_tids[m], gdir, mpath, is_gd ? 4U : 5U) == 0) {
                 if (!has_wmm) {
                     char qerr[128] = "";
                     if (fs_queue_pkg_for_xmb(mpath, mname, NULL, NULL, NULL, qerr, sizeof(qerr)) == 0) {
