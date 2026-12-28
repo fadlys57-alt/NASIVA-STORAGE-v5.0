@@ -1,4 +1,4 @@
-name: Build NASIVA STORAGE v7.3.7 (.PKG)
+name: Build NASIVA STORAGE v7.3.8 (.PKG)
 
 on:
   push:
@@ -26,7 +26,7 @@ jobs:
           curl -sL https://raw.githubusercontent.com/nothings/stb/master/stb_image.h -o include/stb_image.h
           curl -sL https://raw.githubusercontent.com/nothings/stb/master/stb_image_write.h -o include/stb_image_write.h
 
-      - name: Compile NASIVA_STORAGE.pkg (v7.3.7)
+      - name: Compile NASIVA_STORAGE.pkg (v7.3.8)
         env:
           PS3DEV: /ps3dev
           PSL1GHT: /ps3dev
@@ -40,6 +40,6 @@ jobs:
       - name: Upload NASIVA_STORAGE.pkg Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NASIVA_STORAGE_v7.3.7_PKG
+          name: NASIVA_STORAGE_v7.3.8_PKG
           path: NASIVA_STORAGE.pkg
           if-no-files-found: error
