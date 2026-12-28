@@ -30,6 +30,8 @@ typedef struct {
     char     name[256];
     char     title_id[16];
     uint64_t size_bytes;
+    uint32_t elapsed_sec;
+    int      parts_count;
     int      ok;                /* 1 = Berhasil, 0 = Gagal */
     char     err_msg[96];
 } PkgInstallResultItem;

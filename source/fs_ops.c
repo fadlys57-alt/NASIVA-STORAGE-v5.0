@@ -1606,7 +1606,10 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
     double last_ui_time    = 0.0;
     double last_spd_time   = batch_start;
     uint64_t last_spd_bytes = 0;
+    double last_spd_work   = 0.0;
     double ema_bps         = 0.0;
+    double ema_work_bps    = 0.0;
+    const double PER_FILE_WORK = 384.0 * 1024.0;
     int result = 0;
     char last_created_dir[MAX_PATH_LEN] = "";
 
@@ -1650,17 +1653,24 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
                 double elapsed = now0 - batch_start;
                 if (elapsed < 0.05) elapsed = 0.05;
                 double avg_bps = (double)prog.total_copied / elapsed;
+                double w_done  = (double)prog.total_copied + (double)prog.current_index * PER_FILE_WORK;
+                double w_total = (double)prog.total_bytes  + (double)task_count * PER_FILE_WORK;
+                double w_avg   = w_done / elapsed;
                 double dt = now0 - last_spd_time;
                 if (dt >= 0.25) {
                     double inst_bps = (double)(prog.total_copied - last_spd_bytes) / dt;
-                    ema_bps = (ema_bps > 1.0) ? (0.65 * inst_bps + 0.35 * ema_bps) : inst_bps;
+                    double inst_w   = (w_done - last_spd_work) / dt;
+                    ema_bps      = (ema_bps > 1.0)      ? (0.65 * inst_bps + 0.35 * ema_bps)      : inst_bps;
+                    ema_work_bps = (ema_work_bps > 1.0) ? (0.35 * inst_w   + 0.65 * ema_work_bps) : inst_w;
                     last_spd_time  = now0;
                     last_spd_bytes = prog.total_copied;
+                    last_spd_work  = w_done;
                 }
                 double disp_bps = (ema_bps > 1.0) ? ema_bps : avg_bps;
                 prog.speed_mbps = disp_bps / (1024.0 * 1024.0);
-                if (avg_bps > 1.0 && prog.total_bytes > prog.total_copied) {
-                    prog.eta_seconds = (uint32_t)((double)(prog.total_bytes - prog.total_copied) / avg_bps);
+                double eta_rate = (ema_work_bps > 1.0) ? (0.35 * ema_work_bps + 0.65 * w_avg) : w_avg;
+                if (eta_rate > 1.0 && w_total > w_done) {
+                    prog.eta_seconds = (uint32_t)((w_total - w_done) / eta_rate);
                 } else {
                     prog.eta_seconds = 0;
                 }
@@ -1777,20 +1787,24 @@ int fs_execute_copy_queue(const CopyTask *tasks, int task_count, uint64_t total_
                     double elapsed = now - batch_start;
                     if (elapsed < 0.05) elapsed = 0.05;
                     double avg_bps = (double)prog.total_copied / elapsed;
+                    double w_done  = (double)prog.total_copied + (double)prog.current_index * PER_FILE_WORK;
+                    double w_total = (double)prog.total_bytes  + (double)task_count * PER_FILE_WORK;
+                    double w_avg   = w_done / elapsed;
                     double dt = now - last_spd_time;
                     if (dt >= 0.25) {
                         double inst_bps = (double)(prog.total_copied - last_spd_bytes) / dt;
-                        ema_bps = (ema_bps > 1.0) ? (0.65 * inst_bps + 0.35 * ema_bps) : inst_bps;
+                        double inst_w   = (w_done - last_spd_work) / dt;
+                        ema_bps      = (ema_bps > 1.0)      ? (0.65 * inst_bps + 0.35 * ema_bps)      : inst_bps;
+                        ema_work_bps = (ema_work_bps > 1.0) ? (0.35 * inst_w   + 0.65 * ema_work_bps) : inst_w;
                         last_spd_time  = now;
                         last_spd_bytes = prog.total_copied;
+                        last_spd_work  = w_done;
                     }
                     double disp_bps = (ema_bps > 1.0) ? ema_bps : avg_bps;
                     prog.speed_mbps = disp_bps / (1024.0 * 1024.0);
-                    if (avg_bps > 1.0 && prog.total_bytes > prog.total_copied) {
-                        prog.eta_seconds = (uint32_t)((double)(prog.total_bytes - prog.total_copied) / avg_bps);
-                    } else if (prog.total_bytes == 0 && prog.current_index > 1 && task_count > prog.current_index) {
-                        double sec_per_file = elapsed / (double)prog.current_index;
-                        prog.eta_seconds = (uint32_t)(sec_per_file * (double)(task_count - prog.current_index));
+                    double eta_rate = (ema_work_bps > 1.0) ? (0.35 * ema_work_bps + 0.65 * w_avg) : w_avg;
+                    if (eta_rate > 1.0 && w_total > w_done) {
+                        prog.eta_seconds = (uint32_t)((w_total - w_done) / eta_rate);
                     } else {
                         prog.eta_seconds = 0;
                     }

@@ -27,6 +27,11 @@
 #ifdef USE_EXFAT
 #include "fatfs/ff.h"
 #endif
+#ifdef USE_STB_IMAGE
+#include "stb_image.h"
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "stb_image_write.h"
+#endif
 
 #if defined(__lv2ppu__) && defined(__ALTIVEC__)
 #include <altivec.h>
@@ -873,6 +878,167 @@ static void dbg_crypt_buf(const uint8_t digest16[16], uint64_t start_blk, uint8_
     }
 }
 
+/* =========================================================================
+ * Auto-Watermark PARAM.SFO (" [NS]") & PIC1.PNG (wm_overlay.png 1920x1080)
+ * ========================================================================= */
+static inline uint16_t rd_le16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+static inline uint32_t rd_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static inline void wr_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFU);
+    p[1] = (uint8_t)((v >> 8) & 0xFFU);
+    p[2] = (uint8_t)((v >> 16) & 0xFFU);
+    p[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+static int pkg_watermark_param_sfo(const char *sfo_path, const char *tag) {
+    if (!sfo_path || !tag || !tag[0]) return -1;
+    size_t sfo_len = 0;
+    uint8_t *buf = fs_read_small_file(sfo_path, 128 * 1024, &sfo_len);
+    if (!buf || sfo_len < 20) { free(buf); return -1; }
+    if (buf[0] != 0x00 || buf[1] != 'P' || buf[2] != 'S' || buf[3] != 'F') {
+        free(buf); return -1;
+    }
+
+    uint32_t key_tbl  = rd_le32(buf + 8);
+    uint32_t data_tbl = rd_le32(buf + 12);
+    uint32_t entries  = rd_le32(buf + 16);
+    if (entries > 256 || (size_t)20 + (size_t)entries * 16 > sfo_len) {
+        free(buf); return -1;
+    }
+
+    int modified = 0;
+    for (uint32_t i = 0; i < entries; i++) {
+        uint8_t *ent = buf + 20 + i * 16;
+        uint16_t koff   = rd_le16(ent + 0);
+        uint16_t dfmt   = rd_le16(ent + 2);
+        uint32_t dmax   = rd_le32(ent + 8);
+        uint32_t doff   = rd_le32(ent + 12);
+
+        if ((size_t)key_tbl + koff >= sfo_len) continue;
+        const char *kname = (const char *)(buf + key_tbl + koff);
+        if (strcmp(kname, "TITLE") != 0) continue;
+        if (dfmt != 0x0204U || dmax < 8 || (size_t)data_tbl + doff + dmax > sfo_len) continue;
+
+        char *val = (char *)(buf + data_tbl + doff);
+        char cur[256];
+        size_t clen = 0;
+        while (clen < dmax - 1 && clen + 1 < sizeof(cur) && val[clen] != '\0') {
+            cur[clen] = val[clen];
+            clen++;
+        }
+        cur[clen] = '\0';
+        while (clen > 0 && (cur[clen - 1] == ' ' || cur[clen - 1] == '\r' || cur[clen - 1] == '\n')) {
+            cur[--clen] = '\0';
+        }
+        /* Hindari duplikasi jika sudah ada [NS] */
+        if (strstr(cur, "[NS]") != NULL || strstr(cur, "[ns]") != NULL) {
+            break;
+        }
+        size_t tlen = strlen(tag);
+        size_t max_base = (dmax - 1 > tlen) ? (dmax - 1 - tlen) : 0;
+        if (clen > max_base) clen = max_base;
+        cur[clen] = '\0';
+
+        char updated[256];
+        snprintf(updated, sizeof(updated), "%s%s", cur, tag);
+        size_t ulen = strlen(updated);
+        if (ulen >= dmax) ulen = dmax - 1;
+
+        memset(val, 0, dmax);
+        memcpy(val, updated, ulen);
+        val[ulen] = '\0';
+        wr_le32(ent + 4, (uint32_t)(ulen + 1)); /* data_len termasuk null terminator */
+        modified = 1;
+        break;
+    }
+
+    int rc = 0;
+    if (modified) {
+        PkgFile pf;
+        if (pf_open_write(&pf, sfo_path) == 0) {
+            rc = pf_write_all(&pf, buf, sfo_len);
+            pf_close(&pf);
+        } else {
+            rc = -1;
+        }
+    }
+    free(buf);
+    return rc;
+}
+
+static int pkg_watermark_pic1(const char *game_dir) {
+#ifdef USE_STB_IMAGE
+    if (!game_dir || !game_dir[0]) return -1;
+    char pic1_path[MAX_PATH_LEN];
+    snprintf(pic1_path, sizeof(pic1_path), "%s/PIC1.PNG", game_dir);
+    if (!fs_path_exists(pic1_path)) return 0;
+
+    const char *ov_paths[2] = {
+        "/dev_hdd0/game/NASIVA001/USRDIR/wm_overlay.png",
+        "wm_overlay.png"
+    };
+    const char *ov_path = NULL;
+    for (int i = 0; i < 2; i++) {
+        if (fs_path_exists(ov_paths[i])) { ov_path = ov_paths[i]; break; }
+    }
+    if (!ov_path) return 0;
+
+    size_t bg_sz = 0, ov_sz = 0;
+    unsigned char *bg_raw = fs_read_small_file(pic1_path, 8 * 1024 * 1024, &bg_sz);
+    if (!bg_raw || bg_sz < 64) { free(bg_raw); return -1; }
+    int bw = 0, bh = 0, bc = 0;
+    unsigned char *bg = stbi_load_from_memory(bg_raw, (int)bg_sz, &bw, &bh, &bc, 4);
+    free(bg_raw);
+    if (!bg || bw <= 0 || bh <= 0) { if (bg) stbi_image_free(bg); return -1; }
+
+    unsigned char *ov_raw = fs_read_small_file(ov_path, 4 * 1024 * 1024, &ov_sz);
+    if (!ov_raw || ov_sz < 64) { free(ov_raw); stbi_image_free(bg); return -1; }
+    int ow = 0, oh = 0, oc = 0;
+    unsigned char *ov = stbi_load_from_memory(ov_raw, (int)ov_sz, &ow, &oh, &oc, 4);
+    free(ov_raw);
+    if (!ov || ow <= 0 || oh <= 0) {
+        if (ov) stbi_image_free(ov);
+        stbi_image_free(bg);
+        return -1;
+    }
+
+    for (int y = 0; y < bh; y++) {
+        int oy = (bh == oh) ? y : (int)(((int64_t)y * oh) / bh);
+        const unsigned char *ov_row = ov + ((size_t)oy * (size_t)ow * 4U);
+        unsigned char *bg_row       = bg + ((size_t)y  * (size_t)bw * 4U);
+        for (int x = 0; x < bw; x++) {
+            int ox = (bw == ow) ? x : (int)(((int64_t)x * ow) / bw);
+            const unsigned char *s = ov_row + (size_t)ox * 4U;
+            unsigned int a = s[3];
+            if (a == 0U) continue; /* Fast skip ~85% area tengah transparan! */
+            unsigned char *d = bg_row + (size_t)x * 4U;
+            if (a == 255U) {
+                d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = 255;
+            } else {
+                unsigned int ia = 255U - a;
+                d[0] = (unsigned char)((s[0] * a + d[0] * ia + 127U) / 255U);
+                d[1] = (unsigned char)((s[1] * a + d[1] * ia + 127U) / 255U);
+                d[2] = (unsigned char)((s[2] * a + d[2] * ia + 127U) / 255U);
+                d[3] = 255;
+            }
+        }
+    }
+
+    stbi_write_png_compression_level = 4;
+    int ok = stbi_write_png(pic1_path, bw, bh, 4, bg, bw * 4);
+    stbi_image_free(ov);
+    stbi_image_free(bg);
+    return ok ? 0 : -1;
+#else
+    (void)game_dir;
+    return 0;
+#endif
+}
+
 int pkg_build_micro_pkg(const char *content_id, const char *game_dir, const char *out_pkg_path) {
     if (!content_id || !content_id[0] || !game_dir || !out_pkg_path) return -1;
 
@@ -1032,7 +1198,7 @@ typedef struct {
     uint32_t type;
 } PkgItem;
 
-static int read_pkg_header_size(const char *path, uint64_t *data_sz_out) {
+static int read_pkg_header_size(const char *path, uint64_t *data_sz_out, uint32_t *item_cnt_out) {
     PkgFile pf;
     if (pf_open_read(&pf, path) != 0) return -1;
     uint8_t hdr[0xC0];
@@ -1040,7 +1206,8 @@ static int read_pkg_header_size(const char *path, uint64_t *data_sz_out) {
     pf_close(&pf);
     if (nr < (ssize_t)sizeof(hdr)) return -1;
     if (hdr[0] != 0x7F || hdr[1] != 'P' || hdr[2] != 'K' || hdr[3] != 'G') return -1;
-    if (data_sz_out) *data_sz_out = rd_be64(hdr + 0x28);
+    if (item_cnt_out) *item_cnt_out = rd_be32(hdr + 0x14);
+    if (data_sz_out)  *data_sz_out  = rd_be64(hdr + 0x28);
     return 0;
 }
 
@@ -1188,6 +1355,84 @@ static void pkg_reader_thread(void *arg) {
 }
 #endif
 
+static void pkg_clean_game_name(const char *raw_name, const char *hdd_root, const char *title_id,
+                                char *out, size_t out_len) {
+    /* 1) Utamakan judul resmi dari PARAM.SFO jika sudah terekstrak */
+    if (hdd_root && title_id && title_id[0]) {
+        char sfo_p[MAX_PATH_LEN], ttl[128] = "", tid[16] = "", cat[8] = "";
+        snprintf(sfo_p, sizeof(sfo_p), "%s/game/%s/PARAM.SFO", hdd_root, title_id);
+        if (fs_read_param_sfo(sfo_p, ttl, sizeof(ttl), tid, sizeof(tid), cat, sizeof(cat)) == 0 && ttl[0]) {
+            /* Ganti newline pada judul SFO (mis. "Sonic\nRacing") menjadi spasi */
+            size_t j = 0;
+            for (size_t i = 0; ttl[i] && j + 1 < out_len; i++) {
+                char c = (ttl[i] == '\n' || ttl[i] == '\r') ? ' ' : ttl[i];
+                if (c == ' ' && j > 0 && out[j - 1] == ' ') continue;
+                out[j++] = c;
+            }
+            out[j] = '\0';
+            if (out[0]) return;
+        }
+    }
+    /* 2) Fallback: bersihkan ekstensi .pkg dan akhiran Part1/Part 1/_Part1 */
+    snprintf(out, out_len, "%s", raw_name ? raw_name : "");
+    size_t len = strlen(out);
+    if (len > 4 && strcasecmp(out + len - 4, ".pkg") == 0) {
+        out[len - 4] = '\0';
+        len -= 4;
+    }
+    /* Potong akhiran seperti " Part1", " Part 01", "_Part2", "-part3", "(Part 1)" */
+    for (size_t i = len; i > 0; i--) {
+        if (i + 4 <= len && strncasecmp(out + i - 1, "part", 4) == 0) {
+            size_t cut = i - 1;
+            while (cut > 0 && (out[cut - 1] == ' ' || out[cut - 1] == '_' || out[cut - 1] == '-' || out[cut - 1] == '(' || out[cut - 1] == '[')) {
+                cut--;
+            }
+            if (cut >= 3) {
+                out[cut] = '\0';
+            }
+            break;
+        }
+    }
+}
+
+static void pkg_summary_add_or_merge(PkgInstallSummary *sum, const PkgInstallResultItem *res, const char *hdd_root) {
+    if (!sum || !res) return;
+    int idx = -1;
+    if (res->title_id[0]) {
+        for (int i = 0; i < sum->count; i++) {
+            if (sum->items[i].title_id[0] && strcasecmp(sum->items[i].title_id, res->title_id) == 0) {
+                idx = i;
+                break;
+            }
+        }
+    }
+    if (idx >= 0) {
+        PkgInstallResultItem *dst = &sum->items[idx];
+        dst->size_bytes  += res->size_bytes;
+        dst->elapsed_sec += res->elapsed_sec;
+        dst->parts_count += 1;
+        if (!res->ok) {
+            dst->ok = 0;
+            if (!dst->err_msg[0] && res->err_msg[0]) {
+                snprintf(dst->err_msg, sizeof(dst->err_msg), "%s", res->err_msg);
+            }
+        }
+        /* Perbarui nama dari PARAM.SFO jika part terakhir baru mengekstrak PARAM.SFO */
+        pkg_clean_game_name(dst->name, hdd_root, dst->title_id, dst->name, sizeof(dst->name));
+    } else if (sum->count < MAX_PKG_QUEUE) {
+        PkgInstallResultItem item = *res;
+        item.parts_count = 1;
+        pkg_clean_game_name(res->name, hdd_root, res->title_id, item.name, sizeof(item.name));
+        sum->items[sum->count++] = item;
+    }
+    sum->ok_count = 0;
+    sum->fail_count = 0;
+    for (int i = 0; i < sum->count; i++) {
+        if (sum->items[i].ok) sum->ok_count++;
+        else                  sum->fail_count++;
+    }
+}
+
 int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
                              const char pkg_names[][256],
                              int pkg_count,
@@ -1200,13 +1445,18 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
     if (pkg_count > MAX_PKG_QUEUE) pkg_count = MAX_PKG_QUEUE;
     if (summary_out) memset(summary_out, 0, sizeof(*summary_out));
 
-    /* Pre-scan total data bytes across all PKGs for accurate queue progress & ETA */
+    /* Pre-scan total data bytes & file count across all PKGs for weighted ETA (anti-melenceng di ribuan file kecil!) */
     uint64_t pkg_sizes[MAX_PKG_QUEUE];
     uint64_t queue_total = 0;
+    uint64_t queue_total_items = 0;
+    uint64_t queue_done_items  = 0;
+    const double PER_FILE_WORK = 384.0 * 1024.0; /* ~18-20ms overhead open/create/close per file di HDD0 PS3 */
     for (int i = 0; i < pkg_count; i++) {
         pkg_sizes[i] = 0;
-        if (read_pkg_header_size(pkg_paths[i], &pkg_sizes[i]) == 0) {
-            queue_total += pkg_sizes[i];
+        uint32_t icnt = 0;
+        if (read_pkg_header_size(pkg_paths[i], &pkg_sizes[i], &icnt) == 0) {
+            queue_total       += pkg_sizes[i];
+            queue_total_items += (uint64_t)icnt;
         }
     }
 
@@ -1301,7 +1551,9 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
     double   last_ui_time   = 0.0;
     double   last_spd_time  = batch_start;
     uint64_t last_spd_bytes = 0;
+    double   last_spd_work  = 0.0;
     double   ema_bps        = 0.0;
+    double   ema_work_bps   = 0.0;
     int      overall_cancel = 0;
 
     /* Track unique Title IDs that extracted a PARAM.SFO for 1s micro-PKG XMB registration */
@@ -1310,6 +1562,7 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
     int  micro_cnt = 0;
 
     for (int pi = 0; pi < pkg_count; pi++) {
+        double pkg_start = pkg_now_sec();
         PkgInstallResultItem res;
         memset(&res, 0, sizeof(res));
         snprintf(res.name, sizeof(res.name), "%.250s", pkg_names[pi]);
@@ -1332,9 +1585,10 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
         PkgFile pf;
         if (pf_open_read(&pf, pkg_paths[pi]) != 0) {
             snprintf(res.err_msg, sizeof(res.err_msg), "Gagal buka file PKG");
-            if (summary_out && summary_out->count < MAX_PKG_QUEUE) {
-                summary_out->items[summary_out->count++] = res;
-                summary_out->fail_count++;
+            if (summary_out) {
+                double pel = pkg_now_sec() - pkg_start;
+                res.elapsed_sec = (pel > 0.0) ? (uint32_t)(pel + 0.5) : 0U;
+                pkg_summary_add_or_merge(summary_out, &res, hdd_root);
             }
             continue;
         }
@@ -1344,9 +1598,10 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
             hdr[0] != 0x7F || hdr[1] != 'P' || hdr[2] != 'K' || hdr[3] != 'G') {
             pf_close(&pf);
             snprintf(res.err_msg, sizeof(res.err_msg), "Header PKG tidak valid");
-            if (summary_out && summary_out->count < MAX_PKG_QUEUE) {
-                summary_out->items[summary_out->count++] = res;
-                summary_out->fail_count++;
+            if (summary_out) {
+                double pel = pkg_now_sec() - pkg_start;
+                res.elapsed_sec = (pel > 0.0) ? (uint32_t)(pel + 0.5) : 0U;
+                pkg_summary_add_or_merge(summary_out, &res, hdd_root);
             }
             continue;
         }
@@ -1373,9 +1628,10 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
         if (item_count == 0 || item_count > 65536 || data_sz == 0) {
             pf_close(&pf);
             snprintf(res.err_msg, sizeof(res.err_msg), "Isi PKG kosong / rusak");
-            if (summary_out && summary_out->count < MAX_PKG_QUEUE) {
-                summary_out->items[summary_out->count++] = res;
-                summary_out->fail_count++;
+            if (summary_out) {
+                double pel = pkg_now_sec() - pkg_start;
+                res.elapsed_sec = (pel > 0.0) ? (uint32_t)(pel + 0.5) : 0U;
+                pkg_summary_add_or_merge(summary_out, &res, hdd_root);
             }
             continue;
         }
@@ -1390,9 +1646,10 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
         if (!tbl_raw || !items) {
             free(tbl_raw); free(items); pf_close(&pf);
             snprintf(res.err_msg, sizeof(res.err_msg), "Memori tidak cukup");
-            if (summary_out && summary_out->count < MAX_PKG_QUEUE) {
-                summary_out->items[summary_out->count++] = res;
-                summary_out->fail_count++;
+            if (summary_out) {
+                double pel = pkg_now_sec() - pkg_start;
+                res.elapsed_sec = (pel > 0.0) ? (uint32_t)(pel + 0.5) : 0U;
+                pkg_summary_add_or_merge(summary_out, &res, hdd_root);
             }
             continue;
         }
@@ -1400,9 +1657,10 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
         if (pf_seek(&pf, data_off) != 0 || pf_read_exact(&pf, tbl_raw, tbl_bytes) < (ssize_t)tbl_bytes) {
             free(tbl_raw); free(items); pf_close(&pf);
             snprintf(res.err_msg, sizeof(res.err_msg), "Gagal baca tabel PKG");
-            if (summary_out && summary_out->count < MAX_PKG_QUEUE) {
-                summary_out->items[summary_out->count++] = res;
-                summary_out->fail_count++;
+            if (summary_out) {
+                double pel = pkg_now_sec() - pkg_start;
+                res.elapsed_sec = (pel > 0.0) ? (uint32_t)(pel + 0.5) : 0U;
+                pkg_summary_add_or_merge(summary_out, &res, hdd_root);
             }
             continue;
         }
@@ -1432,6 +1690,7 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
          * ke awal file PKG pada setiap file kecil (10x lebih cepat untuk ribuan file audio/asset)! */
         uint64_t name_min = UINT64_MAX, name_max = 0;
         for (uint32_t k = 0; k < item_count; k++) {
+            queue_done_items++;
             if (items[k].name_sz == 0 || items[k].name_sz >= 255) continue;
             uint64_t no = (uint64_t)items[k].name_off;
             uint64_t ne = no + (uint64_t)items[k].name_sz;
@@ -1614,18 +1873,25 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
                     double elapsed = now - batch_start;
                     if (elapsed < 0.05) elapsed = 0.05;
                     double avg_bps = (double)prog.queue_copied / elapsed;
+                    double w_done  = (double)prog.queue_copied + (double)queue_done_items * PER_FILE_WORK;
+                    double w_total = (double)prog.queue_total  + (double)queue_total_items * PER_FILE_WORK;
+                    double w_avg   = w_done / elapsed;
                     double dt = now - last_spd_time;
                     if (dt >= 0.25) {
                         double inst_bps = (double)(prog.queue_copied - last_spd_bytes) / dt;
-                        ema_bps = (ema_bps > 1.0) ? (0.65 * inst_bps + 0.35 * ema_bps) : inst_bps;
+                        double inst_w   = (w_done - last_spd_work) / dt;
+                        ema_bps      = (ema_bps > 1.0)      ? (0.65 * inst_bps + 0.35 * ema_bps)      : inst_bps;
+                        ema_work_bps = (ema_work_bps > 1.0) ? (0.35 * inst_w   + 0.65 * ema_work_bps) : inst_w;
                         last_spd_time  = now;
                         last_spd_bytes = prog.queue_copied;
+                        last_spd_work  = w_done;
                     }
                     double disp_bps = (ema_bps > 1.0) ? ema_bps : avg_bps;
                     prog.speed_mbps = disp_bps / (1024.0 * 1024.0);
                     prog.elapsed_seconds = (uint32_t)elapsed;
-                    if (avg_bps > 1.0 && prog.queue_total > prog.queue_copied) {
-                        prog.eta_seconds = (uint32_t)((double)(prog.queue_total - prog.queue_copied) / avg_bps);
+                    double eta_rate = (ema_work_bps > 1.0) ? (0.35 * ema_work_bps + 0.65 * w_avg) : w_avg;
+                    if (eta_rate > 1.0 && w_total > w_done) {
+                        prog.eta_seconds = (uint32_t)((w_total - w_done) / eta_rate);
                     } else {
                         prog.eta_seconds = 0;
                     }
@@ -1636,6 +1902,7 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
                         if ((p1 - p0) > 0.4) {
                             double pd = p1 - p0;
                             batch_start   += pd;
+                            pkg_start     += pd;
                             last_spd_time += pd;
                             now            = p1;
                         }
@@ -1705,10 +1972,12 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
         pf_close(&pf);
 
         res.ok = pkg_ok;
-        if (summary_out && summary_out->count < MAX_PKG_QUEUE) {
-            summary_out->items[summary_out->count++] = res;
-            if (pkg_ok) summary_out->ok_count++;
-            else        summary_out->fail_count++;
+        {
+            double pel = pkg_now_sec() - pkg_start;
+            res.elapsed_sec = (pel > 0.5) ? (uint32_t)(pel + 0.5) : 1U;
+        }
+        if (summary_out) {
+            pkg_summary_add_or_merge(summary_out, &res, hdd_root);
         }
 
         if (pkg_ok && title_id[0] && micro_cnt < MAX_PKG_QUEUE) { (void)extracted_sfo;
@@ -1744,6 +2013,11 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
             if (fs_read_param_sfo(sfo_p, ttl, sizeof(ttl), tid, sizeof(tid), cat, sizeof(cat)) == 0) {
                 if (strcasecmp(cat, "GD") == 0) continue; /* Gamedata/DLC tidak butuh ikon XMB */
             }
+            snprintf(prog.cur_entry, sizeof(prog.cur_entry), "Memasang watermark [NS] & PIC1 (%s)...", micro_tids[m]);
+            if (on_progress) on_progress(&prog, userdata);
+            pkg_watermark_param_sfo(sfo_p, " [NS]");
+            pkg_watermark_pic1(gdir);
+
             char mpath[MAX_PATH_LEN], mname[64];
             snprintf(mname, sizeof(mname), "micro_%s.pkg", micro_tids[m]);
             snprintf(mpath, sizeof(mpath), "/dev_hdd0/tmp/nasiva_micro/%s", mname);

@@ -726,7 +726,7 @@ static void draw_main_ui(void) {
     int right_edge = SCREEN_W - PAD_X;
     gfx_text_right(right_edge, PAD_Y + 25, clk, 26.0f, COL_WHITE, 1);
     gfx_rounded_rect(right_edge - 178, PAD_Y + 2, 82, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
-    gfx_text_center(right_edge - 137, PAD_Y + 21, "v7.2.8", 13.5f, COL_WHITE, 1);
+    gfx_text_center(right_edge - 137, PAD_Y + 21, "v7.3.1", 13.5f, COL_WHITE, 1);
 
     /* Baris 1 Header (realtime): CPU, RSX, FAN %, Play Time, Total Nyala & Mati Paksa */
     uint32_t up_sec = (g_start_ms > 0) ? (uint32_t)((now_ms() - g_start_ms) / 1000ULL) : 0;
@@ -1591,7 +1591,7 @@ static void draw_main_ui(void) {
         gfx_rounded_rect(ox, oy, ow, oh, 20, 0xFF0E1422, COL_WHITE, 2);
 
         char hdr[96];
-        snprintf(hdr, sizeof(hdr), "Selesai: %d berhasil, %d gagal", g_pkg_summary.ok_count, g_pkg_summary.fail_count);
+        snprintf(hdr, sizeof(hdr), "Selesai: %d game berhasil, %d gagal", g_pkg_summary.ok_count, g_pkg_summary.fail_count);
         gfx_text_ttf(ox + 34, oy + 50, hdr, 27.0f, g_pkg_summary.fail_count == 0 ? 0xFF4ADE80 : 0xFFFACC15, 1);
 
         char tot_sz[32], tot_tm[32], avg_str[128];
@@ -1601,22 +1601,32 @@ static void draw_main_ui(void) {
                  g_pkg_summary.avg_mbps, tot_sz, tot_tm);
         gfx_text_ttf(ox + 34, oy + 80, avg_str, 16.0f, 0xFF93C5FD, 1);
 
-        /* Daftar hasil setiap PKG (maksimal 7 baris tampil, bisa scroll UP/DOWN) */
-        int vis = 7;
-        int ly_p = oy + 104;
+        /* Header kolom tabel ringkasan game */
+        gfx_rounded_rect(ox + 30, oy + 96, ow - 60, 28, 8, COL_DARK_GRAY, 0, 0);
+        gfx_text_ttf(ox + 44, oy + 115, "Nama Game", 14.5f, COL_WHITE, 1);
+        gfx_text_right(ox + ow - 170, oy + 115, "Ukuran", 14.5f, COL_WHITE, 1);
+        gfx_text_right(ox + ow - 44,  oy + 115, "Waktu",  14.5f, COL_WHITE, 1);
+
+        /* Daftar hasil per game (multi-part sudah digabung jadi 1 game, maksimal 6 baris tampil, bisa scroll UP/DOWN) */
+        int vis = 6;
+        int ly_p = oy + 130;
         for (int r = 0; r < vis && (g_pkg_res_scroll + r) < g_pkg_summary.count; r++) {
             const PkgInstallResultItem *it = &g_pkg_summary.items[g_pkg_res_scroll + r];
-            int ry = ly_p + r * 36;
-            gfx_rounded_rect(ox + 30, ry, ow - 60, 32, 8, 0xFF162036, 0xFF2B3A5A, 1);
-            char nm[72];
-            snprintf(nm, sizeof(nm), "%.64s", it->name);
-            gfx_text_ttf(ox + 44, ry + 22, nm, 15.0f, COL_WHITE, 0);
+            int ry = ly_p + r * 38;
+            gfx_rounded_rect(ox + 30, ry, ow - 60, 34, 8, 0xFF162036, 0xFF2B3A5A, 1);
+            char nm[80], isz[32], idur[32];
+            if (it->parts_count > 1) snprintf(nm, sizeof(nm), "%.46s [%d part]", it->name, it->parts_count);
+            else                     snprintf(nm, sizeof(nm), "%.56s", it->name);
+            format_bytes_str(it->size_bytes, isz, sizeof(isz));
+            format_duration_str(it->elapsed_sec, idur, sizeof(idur));
+            gfx_text_ttf(ox + 44, ry + 23, nm, 15.0f, COL_WHITE, 1);
             if (it->ok) {
-                gfx_text_right(ox + ow - 44, ry + 22, "Berhasil", 15.0f, 0xFF4ADE80, 1);
+                gfx_text_right(ox + ow - 170, ry + 23, isz,  15.0f, COL_LIGHT, 1);
+                gfx_text_right(ox + ow - 44,  ry + 23, idur, 15.0f, 0xFF4ADE80, 1);
             } else {
                 char em[64];
                 snprintf(em, sizeof(em), "Gagal: %.40s", it->err_msg[0] ? it->err_msg : "Error");
-                gfx_text_right(ox + ow - 44, ry + 22, em, 14.0f, 0xFFF87171, 1);
+                gfx_text_right(ox + ow - 44, ry + 23, em, 14.0f, 0xFFF87171, 1);
             }
         }
         if (g_pkg_summary.count > vis) {
@@ -3209,7 +3219,7 @@ int main(int argc, char *argv[]) {
 
             if (g_focus == 14) {
                 if ((p & (1 << 0)) && g_pkg_res_scroll > 0) g_pkg_res_scroll--;
-                if ((p & (1 << 1)) && g_pkg_res_scroll + 7 < g_pkg_summary.count) g_pkg_res_scroll++;
+                if ((p & (1 << 1)) && g_pkg_res_scroll + 6 < g_pkg_summary.count) g_pkg_res_scroll++;
                 if (p & (1 << 10)) g_modal_btn = (g_modal_btn + 2) % 3;
                 if (p & (1 << 11)) g_modal_btn = (g_modal_btn + 1) % 3;
                 if (p & (1 << 2)) {
