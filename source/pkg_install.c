@@ -783,7 +783,8 @@ static void pf_close(PkgFile *pf) {
  * Destination Path Resolver (handles normal game/TID and ../dev_hdd0/...)
  * ========================================================================= */
 static void resolve_pkg_dest_path(const char *hdd_root, const char *title_id,
-                                  const char *raw_name, char *out, size_t out_len) {
+                                  uint32_t content_type, const char *raw_name,
+                                  char *out, size_t out_len) {
     /* Normalize backslashes and leading slashes */
     char clean[256];
     size_t j = 0;
@@ -793,10 +794,11 @@ static void resolve_pkg_dest_path(const char *hdd_root, const char *title_id,
     }
     clean[j] = '\0';
 
-    /* Case 1: Path-traversal PKG targeting dev_hdd0 directly (e.g. "../dev_hdd0/PS3ISO/Game.iso.0") */
+    /* Case 1: Path-traversal PKG targeting dev_hdd0 directly (e.g. "../dev_hdd0/...", "../../game/...") */
     const char *p = clean;
+    int had_dotdot = 0;
     while (strncmp(p, "../", 3) == 0 || strncmp(p, "./", 2) == 0 || *p == '/') {
-        if (strncmp(p, "../", 3) == 0) p += 3;
+        if (strncmp(p, "../", 3) == 0) { p += 3; had_dotdot = 1; }
         else if (strncmp(p, "./", 2) == 0) p += 2;
         else p++;
     }
@@ -806,12 +808,28 @@ static void resolve_pkg_dest_path(const char *hdd_root, const char *title_id,
         snprintf(out, out_len, (hl > 0 && hdd_root[hl - 1] == '/') ? "%s%s" : "%s/%s", hdd_root, rel);
         return;
     }
+    /* Cegah /dev_hdd0/game/game/<TID> pada custom/Theme PKG yang memakai ../game/<TID>/... */
+    if (had_dotdot &&
+        (strncasecmp(p, "game/", 5) == 0 || strncasecmp(p, "exdata/", 7) == 0 ||
+         strncasecmp(p, "PS3ISO/", 7) == 0 || strncasecmp(p, "GAMES/", 6) == 0 ||
+         strncasecmp(p, "GAMEZ/", 6) == 0 || strncasecmp(p, "packages/", 9) == 0 ||
+         strncasecmp(p, "home/", 5) == 0 || strncasecmp(p, "theme/", 6) == 0)) {
+        size_t hl = strlen(hdd_root);
+        snprintf(out, out_len, (hl > 0 && hdd_root[hl - 1] == '/') ? "%s%s" : "%s/%s", hdd_root, p);
+        return;
+    }
 
-    /* Case 2: Standard PKG relative to <hdd_root>/game/<title_id>/ with safe ".." collapsing */
+    /* Case 2: Base directory sesuai ContentType PS3 (Theme=9 -> /dev_hdd0/theme/, default -> /dev_hdd0/game/<TID>/) */
     const char *segs[32];
     int seg_cnt = 0;
     char tmp[MAX_PATH_LEN];
-    snprintf(tmp, sizeof(tmp), "game/%s/%s", title_id, clean);
+    if (content_type == 9U) {
+        snprintf(tmp, sizeof(tmp), "theme/%s", clean);
+    } else if (content_type == 0x0AU) {
+        snprintf(tmp, sizeof(tmp), "widget/%s", clean);
+    } else {
+        snprintf(tmp, sizeof(tmp), "game/%s/%s", title_id, clean);
+    }
 
     char *tok = tmp;
     while (*tok) {
@@ -1267,11 +1285,14 @@ int pkg_build_micro_pkg(const char *content_id, const char *game_dir, const char
     return pkg_build_micro_pkg_ex(content_id, NULL, game_dir, out_pkg_path, 5U);
 }
 
-/* Baca InstallDirectory dari MetaHeader PKG (TLV Tag 0x06 atau 0x0A, mis. BLJM61357_DATAPACK).
- * PS3 Package Manager menggunakan field ini untuk folder panjang/khusus di /dev_hdd0/game/<InstallDirectory>/. */
-static int pkg_read_install_dir_meta(PkgFile *pf, uint32_t pkg_info_off, uint32_t meta_count,
-                                     uint64_t data_off, char *out_dir, size_t out_len) {
-    if (!pf || !out_dir || out_len < 16 || meta_count == 0 || meta_count > 32) return -1;
+/* Baca ContentType (Tag 0x02) & InstallDirectory (Tag 0x0A/0x0E prioritas utama, fallback Tag 0x06)
+ * dari MetaHeader PKG. Jangan berhenti di Tag 0x06 agar Tag 0x0A/0x0E (override InstallDirectory) selalu terbaca! */
+static int pkg_read_meta_info(PkgFile *pf, uint32_t pkg_info_off, uint32_t meta_count,
+                              uint64_t data_off, char *out_dir, size_t out_len,
+                              uint32_t *content_type_out) {
+    if (content_type_out) *content_type_out = 5U;
+    if (out_dir && out_len > 0) out_dir[0] = '\0';
+    if (!pf || meta_count == 0 || meta_count > 32) return -1;
     if (pkg_info_off < 0x80U || (uint64_t)pkg_info_off >= data_off) return -1;
     uint64_t avail = data_off - (uint64_t)pkg_info_off;
     if (avail < 16ULL) return -1;
@@ -1281,13 +1302,17 @@ static int pkg_read_install_dir_meta(PkgFile *pf, uint32_t pkg_info_off, uint32_
     ssize_t nr = pf_read_exact(pf, mbuf, rlen);
     if (nr < 16) return -1;
 
+    char tag6_dir[64] = "";
+    char idir_ovr[64] = "";
     size_t pos = 0;
     for (uint32_t i = 0; i < meta_count && pos + 8U <= (size_t)nr; i++) {
         uint32_t mtype = rd_be32(mbuf + pos);
         uint32_t msize = rd_be32(mbuf + pos + 4);
         pos += 8U;
         if (msize > (size_t)nr - pos) break;
-        if ((mtype == 6U || mtype == 10U) && msize >= 4U && msize <= 64U) {
+        if (mtype == 2U && msize == 4U && content_type_out) {
+            *content_type_out = rd_be32(mbuf + pos);
+        } else if ((mtype == 6U || mtype == 10U || mtype == 14U) && msize >= 4U && msize <= 64U) {
             char cand[64];
             size_t clen = 0;
             while (clen < msize && clen + 1 < sizeof(cand) && mbuf[pos + clen] != 0) {
@@ -1301,11 +1326,20 @@ static int pkg_read_install_dir_meta(PkgFile *pf, uint32_t pkg_info_off, uint32_
                 if (!(isalnum(ch) || ch == '_' || ch == '-')) valid = 0;
             }
             if (valid) {
-                snprintf(out_dir, out_len, "%s", cand);
-                return 0;
+                if (mtype == 10U || mtype == 14U) {
+                    snprintf(idir_ovr, sizeof(idir_ovr), "%s", cand);
+                } else if (!tag6_dir[0]) {
+                    snprintf(tag6_dir, sizeof(tag6_dir), "%s", cand);
+                }
             }
         }
         pos += msize;
+    }
+
+    const char *chosen = idir_ovr[0] ? idir_ovr : tag6_dir;
+    if (chosen[0] && out_dir && out_len > 0) {
+        snprintf(out_dir, out_len, "%s", chosen);
+        return 0;
     }
     return -1;
 }
@@ -1826,9 +1860,9 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
         content_id[36] = '\0';
 
         char title_id[64] = "";
-        /* Prioritas #1: InstallDirectory dari MetaHeader PKG (TLV Tag 6/10),
-         * wajib untuk folder panjang/khusus seperti BLJM61357_DATAPACK / BLES02252_DATAPACK! */
-        if (pkg_read_install_dir_meta(&pf, pkg_info_off, meta_count, data_off, title_id, sizeof(title_id)) != 0) {
+        uint32_t pkg_content_type = 5U;
+        /* Prioritas #1: InstallDirectory (Tag 10/14 > Tag 6) & ContentType (Tag 2) dari MetaHeader PKG */
+        if (pkg_read_meta_info(&pf, pkg_info_off, meta_count, data_off, title_id, sizeof(title_id), &pkg_content_type) != 0) {
             if (strlen(content_id) >= 16 && content_id[6] == '-') {
                 memcpy(title_id, content_id + 7, 9);
                 title_id[9] = '\0';
@@ -1953,7 +1987,39 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
             const char *entry_name = (const char *)nbuf;
 
             char dst_path[MAX_PATH_LEN];
-            resolve_pkg_dest_path(hdd_root, title_id, entry_name, dst_path, sizeof(dst_path));
+            resolve_pkg_dest_path(hdd_root, title_id, pkg_content_type, entry_name, dst_path, sizeof(dst_path));
+
+            /* Catat folder /dev_hdd0/game/<REAL_TID>/ yang benar-benar menerima PARAM.SFO
+             * (penting untuk hybrid/custom PKG yang mengekstrak ke beberapa folder sekaligus via ../game/...) */
+            if (micro_cnt < MAX_PKG_QUEUE) {
+                const char *gp = strstr(dst_path, "/game/");
+                if (gp) {
+                    const char *fn = gp + 6;
+                    const char *sl = strchr(fn, '/');
+                    if (sl && strcasecmp(sl + 1, "PARAM.SFO") == 0) {
+                        size_t fl = (size_t)(sl - fn);
+                        if (fl >= 4 && fl < 63) {
+                            char real_tid[64];
+                            memcpy(real_tid, fn, fl);
+                            real_tid[fl] = '\0';
+                            int rdup = 0;
+                            for (int rm = 0; rm < micro_cnt; rm++) {
+                                if (strcasecmp(micro_tids[rm], real_tid) == 0) { rdup = 1; break; }
+                            }
+                            if (!rdup) {
+                                snprintf(micro_tids[micro_cnt], sizeof(micro_tids[micro_cnt]), "%s", real_tid);
+                                if (fl == 9) {
+                                    snprintf(micro_cids[micro_cnt], sizeof(micro_cids[micro_cnt]),
+                                             "EP0000-%s_00-0000000000000000", real_tid);
+                                } else {
+                                    snprintf(micro_cids[micro_cnt], sizeof(micro_cids[micro_cnt]), "%s", content_id);
+                                }
+                                micro_cnt++;
+                            }
+                        }
+                    }
+                }
+            }
 
             uint32_t ft = items[k].type & 0xFFU;
             if (ft == 4U || ft == 0x12U) {
