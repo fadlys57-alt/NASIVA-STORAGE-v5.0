@@ -2133,6 +2133,48 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
     /* Build tiny (~35-77 KB) micro-PKGs & trigger webMAN MOD sequential auto-install on return to XMB */
     int micro_queued = 0;
     if (!overall_cancel && strcmp(hdd_root, "/dev_hdd0") == 0 && micro_cnt > 0) {
+        /* CFW2OFW Auto-Pairing (PES Gembox/Bitbox/Potato Patch, dll.):
+         * Jika user menginstal launcher NPxx##### (mis. NPEB02252 / PART7) tanpa menginstal ulang
+         * PART1-6 (BLES02252), otomatis deteksi folder pasangan GD (BLES/BLUS/BCES/BCUS/BLJM/...)
+         * di /dev_hdd0/game/ lalu daftarkan juga ke metadata_db_hdd agar tidak error 80010006! */
+        static const char *const CFW2OFW_PREFIXES[] = {
+            "BLES", "BLUS", "BCES", "BCUS", "BLJM", "BCJM",
+            "BLAS", "BCAS", "BLKS", "BCKS", "BLJS", "BCJS"
+        };
+        int orig_micro_cnt = micro_cnt;
+        for (int m = 0; m < orig_micro_cnt && micro_cnt < MAX_PKG_QUEUE; m++) {
+            const char *tid = micro_tids[m];
+            if (strlen(tid) == 9 &&
+                (tid[0] == 'N' || tid[0] == 'n') &&
+                (tid[1] == 'P' || tid[1] == 'p') &&
+                isdigit((unsigned char)tid[4]) && isdigit((unsigned char)tid[5]) &&
+                isdigit((unsigned char)tid[6]) && isdigit((unsigned char)tid[7]) &&
+                isdigit((unsigned char)tid[8])) {
+                const char *serial5 = tid + 4;
+                for (size_t k = 0; k < sizeof(CFW2OFW_PREFIXES) / sizeof(CFW2OFW_PREFIXES[0]); k++) {
+                    if (micro_cnt >= MAX_PKG_QUEUE) break;
+                    char sib_tid[16];
+                    snprintf(sib_tid, sizeof(sib_tid), "%s%s", CFW2OFW_PREFIXES[k], serial5);
+                    int already = 0;
+                    for (int j = 0; j < micro_cnt; j++) {
+                        if (strcasecmp(micro_tids[j], sib_tid) == 0) { already = 1; break; }
+                    }
+                    if (already) continue;
+                    char sib_sfo[MAX_PATH_LEN];
+                    snprintf(sib_sfo, sizeof(sib_sfo), "%s/game/%s/PARAM.SFO", hdd_root, sib_tid);
+                    if (!fs_path_exists(sib_sfo)) continue;
+                    char sttl[128] = "", stid[16] = "", scat[8] = "";
+                    if (fs_read_param_sfo(sib_sfo, sttl, sizeof(sttl), stid, sizeof(stid), scat, sizeof(scat)) == 0 &&
+                        strcasecmp(scat, "GD") == 0) {
+                        snprintf(micro_tids[micro_cnt], sizeof(micro_tids[micro_cnt]), "%s", sib_tid);
+                        snprintf(micro_cids[micro_cnt], sizeof(micro_cids[micro_cnt]),
+                                 "EP0000-%s_00-0000000000000000", sib_tid);
+                        micro_cnt++;
+                    }
+                }
+            }
+        }
+
         int has_wmm = (fs_path_exists("/dev_hdd0/plugins/webftp_server.sprx") ||
                        fs_path_exists("/dev_hdd0/webftp_server.sprx") ||
                        fs_path_exists("/dev_hdd0/tmp/wm_config.bin") ||
@@ -2190,18 +2232,23 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
                 size_t bat_len = (size_t)snprintf(bat_buf, bat_cap,
                                                   "wait 3\n/delete.ps3/dev_hdd0/onxmb.bat\n");
                 int bat_items = 0;
-                for (int i = 0; i < mcnt; i++) {
-                    if (ment[i].is_dir) continue;
-                    size_t nl = strlen(ment[i].name);
-                    if (nl < 5 || strcasecmp(ment[i].name + nl - 4, ".pkg") != 0) continue;
-                    int w = snprintf(bat_buf + bat_len, bat_cap - bat_len,
-                                     "/install.ps3/dev_hdd0/tmp/nasiva_micro/%s\n"
-                                     "wait 6\n"
-                                     "/delete.ps3/dev_hdd0/tmp/nasiva_micro/%s\n",
-                                     ment[i].name, ment[i].name);
-                    if (w > 0 && bat_len + (size_t)w < bat_cap - 128) {
-                        bat_len += (size_t)w;
-                        bat_items++;
+                /* Urutkan 2 pass: pass 0 = non-NP (GD seperti BLES/BLUS) dulu, pass 1 = NP/lainnya (HG launcher) */
+                for (int pass = 0; pass < 2; pass++) {
+                    for (int i = 0; i < mcnt; i++) {
+                        if (ment[i].is_dir) continue;
+                        size_t nl = strlen(ment[i].name);
+                        if (nl < 5 || strcasecmp(ment[i].name + nl - 4, ".pkg") != 0) continue;
+                        int is_np = (strncasecmp(ment[i].name, "micro_NP", 8) == 0);
+                        if ((pass == 0 && is_np) || (pass == 1 && !is_np)) continue;
+                        int w = snprintf(bat_buf + bat_len, bat_cap - bat_len,
+                                         "/install.ps3/dev_hdd0/tmp/nasiva_micro/%s\n"
+                                         "wait 6\n"
+                                         "/delete.ps3/dev_hdd0/tmp/nasiva_micro/%s\n",
+                                         ment[i].name, ment[i].name);
+                        if (w > 0 && bat_len + (size_t)w < bat_cap - 128) {
+                            bat_len += (size_t)w;
+                            bat_items++;
+                        }
                     }
                 }
                 if (bat_items > 0) {
