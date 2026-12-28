@@ -28,10 +28,12 @@ typedef struct {
 
 typedef struct {
     char     name[256];
+    char     base_group[128];   /* nama grup file multi-part (mis. GEMBOX PATCH SUMMER 27) */
     char     title_id[16];
     uint64_t size_bytes;
     uint32_t elapsed_sec;
     int      parts_count;
+    int      multi_tid;         /* 1 jika menggabungkan beberapa Title ID (CFW2OFW / Gembox) */
     int      ok;                /* 1 = Berhasil, 0 = Gagal */
     char     err_msg[96];
 } PkgInstallResultItem;

@@ -1078,27 +1078,42 @@ static int pkg_watermark_pic1(const char *game_dir) {
 #endif
 }
 
-int pkg_build_micro_pkg(const char *content_id, const char *game_dir, const char *out_pkg_path) {
+static int pkg_build_micro_pkg_ex(const char *content_id, const char *game_dir,
+                                  const char *out_pkg_path, uint32_t content_type) {
     if (!content_id || !content_id[0] || !game_dir || !out_pkg_path) return -1;
 
-    char sfo_path[MAX_PATH_LEN], icon_path[MAX_PATH_LEN];
-    snprintf(sfo_path, sizeof(sfo_path), "%s/PARAM.SFO", game_dir);
+    char sfo_path[MAX_PATH_LEN], icon_path[MAX_PATH_LEN], lic_path[MAX_PATH_LEN];
+    snprintf(sfo_path,  sizeof(sfo_path),  "%s/PARAM.SFO", game_dir);
     snprintf(icon_path, sizeof(icon_path), "%s/ICON0.PNG", game_dir);
+    snprintf(lic_path,  sizeof(lic_path),  "%s/LICDIR/LIC.EDAT", game_dir);
 
-    size_t sfo_len = 0, icon_len = 0;
+    size_t sfo_len = 0, icon_len = 0, lic_len = 0;
     unsigned char *sfo_buf = fs_read_small_file(sfo_path, 128 * 1024, &sfo_len);
     if (!sfo_buf || sfo_len < 32) { free(sfo_buf); return -1; }
-    unsigned char *icon_buf = fs_read_small_file(icon_path, 200 * 1024, &icon_len);
+    unsigned char *icon_buf = fs_read_small_file(icon_path, 256 * 1024, &icon_len);
+    /* PENTING untuk CFW2OFW (PES Gembox/Bitbox/Potato Patch):
+     * Sertakan LICDIR/LIC.EDAT (~65 KB) agar XMB installer tidak menghapus lisensi dan mencegah error 80010006! */
+    unsigned char *lic_buf  = fs_read_small_file(lic_path,  512 * 1024, &lic_len);
 
-    int item_cnt = icon_buf ? 2 : 1;
-    const char *names[2] = { "PARAM.SFO", "ICON0.PNG" };
-    unsigned char *datas[2] = { sfo_buf, icon_buf };
-    size_t lens[2] = { sfo_len, icon_len };
+    int item_cnt = 0;
+    const char    *names[4];
+    unsigned char *datas[4];
+    size_t         lens[4];
+    uint32_t       flags[4];
+
+    names[item_cnt] = "PARAM.SFO"; datas[item_cnt] = sfo_buf;  lens[item_cnt] = sfo_len;  flags[item_cnt] = 0x80000003U; item_cnt++;
+    if (icon_buf && icon_len > 0) {
+        names[item_cnt] = "ICON0.PNG"; datas[item_cnt] = icon_buf; lens[item_cnt] = icon_len; flags[item_cnt] = 0x80000003U; item_cnt++;
+    }
+    if (lic_buf && lic_len > 0) {
+        names[item_cnt] = "LICDIR";          datas[item_cnt] = NULL;    lens[item_cnt] = 0;       flags[item_cnt] = 0x80000004U; item_cnt++;
+        names[item_cnt] = "LICDIR/LIC.EDAT"; datas[item_cnt] = lic_buf; lens[item_cnt] = lic_len; flags[item_cnt] = 0x80000003U; item_cnt++;
+    }
 
     /* Align each entry & payload to 16 bytes inside data section */
     uint32_t table_sz = (uint32_t)item_cnt * 32U;
     uint32_t cur_off = table_sz;
-    uint32_t name_off[2], name_sz[2], data_off[2];
+    uint32_t name_off[4], name_sz[4], data_off[4];
     for (int i = 0; i < item_cnt; i++) {
         name_off[i] = cur_off;
         name_sz[i]  = (uint32_t)strlen(names[i]);
@@ -1107,24 +1122,15 @@ int pkg_build_micro_pkg(const char *content_id, const char *game_dir, const char
     uint32_t desc_len = cur_off;
     for (int i = 0; i < item_cnt; i++) {
         data_off[i] = cur_off;
-        cur_off = (cur_off + (uint32_t)lens[i] + 15U) & ~15U;
+        if (lens[i] > 0) cur_off = (cur_off + (uint32_t)lens[i] + 15U) & ~15U;
     }
     uint32_t enc_data_sz = cur_off;
 
-    /* Layout resmi PS3 Debug PKG (psl1ght / pkg.py):
-     *   0x000..0x07F : Header (0x80)
-     *   0x080..0x08F : headerSHA = SHA1(Header)[3..18]
-     *   0x090..0x0BF : metaBlockSHAPadEnc2 (0x30)
-     *   0x0C0..0x0FF : MetaHeader (0x40, 5 entries: DRM=3 Free, ContentType=5 GameExec, PkgType=0xE)
-     *   0x100..0x10F : metaBlockSHA = SHA1(MetaHeader)[3..18]
-     *   0x110..0x13F : metaBlockSHAPadEnc (0x30)
-     *   0x140..      : Encrypted Data (enc_data_sz)
-     *   trailing     : 0x60 zero footer */
     const uint32_t data_start = 0x140U;
     const uint32_t total_sz   = data_start + enc_data_sz + 0x60U;
 
     uint8_t *pkg = (uint8_t *)calloc(1, total_sz);
-    if (!pkg) { free(sfo_buf); free(icon_buf); return -1; }
+    if (!pkg) { free(sfo_buf); free(icon_buf); free(lic_buf); return -1; }
 
     /* 1) Populate Header (0x00..0x7F) dengan contentID/QADigest/KLicensee masih nol untuk QA_Digest */
     pkg[0] = 0x7F; pkg[1] = 'P'; pkg[2] = 'K'; pkg[3] = 'G';
@@ -1145,9 +1151,9 @@ int pkg_build_micro_pkg(const char *content_id, const char *game_dir, const char
         wr_be32(ent + 0x04, name_sz[i]);
         wr_be64(ent + 0x08, (uint64_t)data_off[i]);
         wr_be64(ent + 0x10, (uint64_t)lens[i]);
-        wr_be32(ent + 0x18, 0x80000003U); /* TYPE_OVERWRITE_ALLOWED | TYPE_RAW */
+        wr_be32(ent + 0x18, flags[i]);
         memcpy(dsec + name_off[i], names[i], name_sz[i]);
-        memcpy(dsec + data_off[i], datas[i], lens[i]);
+        if (datas[i] && lens[i] > 0) memcpy(dsec + data_off[i], datas[i], lens[i]);
     }
 
     /* 3) Hitung QA_Digest sesuai pkg.py: SHA1(file_datas + header_0x80 + file_desc_table) */
@@ -1155,7 +1161,7 @@ int pkg_build_micro_pkg(const char *content_id, const char *game_dir, const char
     mbedtls_sha1_init(&qa_ctx);
     mbedtls_sha1_starts_ret(&qa_ctx);
     for (int i = 0; i < item_cnt; i++) {
-        mbedtls_sha1_update_ret(&qa_ctx, datas[i], lens[i]);
+        if (datas[i] && lens[i] > 0) mbedtls_sha1_update_ret(&qa_ctx, datas[i], lens[i]);
     }
     mbedtls_sha1_update_ret(&qa_ctx, pkg, 0x80U);
     mbedtls_sha1_update_ret(&qa_ctx, dsec, desc_len);
@@ -1176,10 +1182,10 @@ int pkg_build_micro_pkg(const char *content_id, const char *game_dir, const char
     wr_be32(meta + 0x08, 3U);          /* drmType = 3 (Free) */
     wr_be32(meta + 0x0C, 2U);
     wr_be32(meta + 0x10, 4U);
-    wr_be32(meta + 0x14, 5U);          /* contentType = 5 (GameExec -> /dev_hdd0/game/<TID>) */
+    wr_be32(meta + 0x14, content_type);/* 5=GameExec (HG -> ikon XMB), 4=GameData (GD -> Data Pack/Update) */
     wr_be32(meta + 0x18, 3U);
     wr_be32(meta + 0x1C, 4U);
-    wr_be32(meta + 0x20, 0x00U);       /* packageType = 0x0 (GameExec + NotOverWrite agar USRDIR aman!) */
+    wr_be32(meta + 0x20, 0x00U);       /* packageType = 0x0 (NotOverWrite agar USRDIR aman!) */
     wr_be32(meta + 0x24, 4U);
     wr_be32(meta + 0x28, 8U);
     wr_be16(meta + 0x2C, 0U);          /* secondaryVersion */
@@ -1223,7 +1229,12 @@ int pkg_build_micro_pkg(const char *content_id, const char *game_dir, const char
     free(pkg);
     free(sfo_buf);
     free(icon_buf);
+    free(lic_buf);
     return rc;
+}
+
+int pkg_build_micro_pkg(const char *content_id, const char *game_dir, const char *out_pkg_path) {
+    return pkg_build_micro_pkg_ex(content_id, game_dir, out_pkg_path, 5U);
 }
 
 /* =========================================================================
@@ -1449,9 +1460,45 @@ static void pkg_clean_game_name(const char *raw_name, const char *hdd_root, cons
     }
 }
 
+static void pkg_extract_base_group(const char *raw_name, char *out, size_t out_len, int *has_part_out) {
+    if (has_part_out) *has_part_out = 0;
+    snprintf(out, out_len, "%s", raw_name ? raw_name : "");
+    size_t len = strlen(out);
+    if (len > 4 && strcasecmp(out + len - 4, ".pkg") == 0) {
+        out[len - 4] = '\0';
+        len -= 4;
+    }
+    for (size_t i = 0; i + 4 < len; i++) {
+        if (strncasecmp(out + i, "part", 4) == 0) {
+            int sep_ok = (i == 0 || out[i - 1] == ' ' || out[i - 1] == '_' || out[i - 1] == '-' ||
+                          out[i - 1] == '(' || out[i - 1] == '[');
+            size_t j = i + 4;
+            while (j < len && (out[j] == ' ' || out[j] == '_' || out[j] == '-')) j++;
+            if (sep_ok && j < len && out[j] >= '0' && out[j] <= '9') {
+                size_t cut = i;
+                while (cut > 0 && (out[cut - 1] == ' ' || out[cut - 1] == '_' || out[cut - 1] == '-' ||
+                                   out[cut - 1] == '(' || out[cut - 1] == '[')) {
+                    cut--;
+                }
+                if (cut >= 3) {
+                    out[cut] = '\0';
+                    if (has_part_out) *has_part_out = 1;
+                }
+                break;
+            }
+        }
+    }
+}
+
 static void pkg_summary_add_or_merge(PkgInstallSummary *sum, const PkgInstallResultItem *res, const char *hdd_root) {
     if (!sum || !res) return;
+    char base_grp[128] = "";
+    int has_part = 0;
+    pkg_extract_base_group(res->name, base_grp, sizeof(base_grp), &has_part);
+
     int idx = -1;
+    int matched_by_group = 0;
+    /* 1) Cocokkan berdasarkan Title ID yang sama */
     if (res->title_id[0]) {
         for (int i = 0; i < sum->count; i++) {
             if (sum->items[i].title_id[0] && strcasecmp(sum->items[i].title_id, res->title_id) == 0) {
@@ -1460,23 +1507,47 @@ static void pkg_summary_add_or_merge(PkgInstallSummary *sum, const PkgInstallRes
             }
         }
     }
+    /* 2) Jika multi-part CFW2OFW (mis. GEMBOX PATCH SUMMER 27 PART1..PART8 REV1) beda Title ID,
+     *    gabungkan tetap jadi 1 game berdasarkan nama dasar file! */
+    if (idx < 0 && has_part && base_grp[0]) {
+        for (int i = 0; i < sum->count; i++) {
+            if (sum->items[i].base_group[0] && strcasecmp(sum->items[i].base_group, base_grp) == 0) {
+                idx = i;
+                matched_by_group = 1;
+                break;
+            }
+        }
+    }
+
     if (idx >= 0) {
         PkgInstallResultItem *dst = &sum->items[idx];
         dst->size_bytes  += res->size_bytes;
         dst->elapsed_sec += res->elapsed_sec;
         dst->parts_count += 1;
+        if (matched_by_group) dst->multi_tid = 1;
         if (!res->ok) {
             dst->ok = 0;
             if (!dst->err_msg[0] && res->err_msg[0]) {
                 snprintf(dst->err_msg, sizeof(dst->err_msg), "%s", res->err_msg);
             }
         }
-        /* Perbarui nama dari PARAM.SFO jika part terakhir baru mengekstrak PARAM.SFO */
-        pkg_clean_game_name(dst->name, hdd_root, dst->title_id, dst->name, sizeof(dst->name));
+        if (dst->multi_tid && dst->base_group[0]) {
+            snprintf(dst->name, sizeof(dst->name), "%s", dst->base_group);
+        } else {
+            pkg_clean_game_name(dst->name, hdd_root, dst->title_id, dst->name, sizeof(dst->name));
+        }
     } else if (sum->count < MAX_PKG_QUEUE) {
         PkgInstallResultItem item = *res;
         item.parts_count = 1;
-        pkg_clean_game_name(res->name, hdd_root, res->title_id, item.name, sizeof(item.name));
+        item.multi_tid   = 0;
+        snprintf(item.base_group, sizeof(item.base_group), "%s", has_part ? base_grp : "");
+        if (has_part && base_grp[0]) {
+            /* Untuk file standalone REV (mis. PART8 REV2.pkg tunggal), simpan nama file bersih tanpa .pkg dulu;
+             * jika nanti ada part lain bergabung, multi_tid akan menampilkan base_group (GEMBOX PATCH SUMMER 27). */
+            pkg_clean_game_name(res->name, hdd_root, res->title_id, item.name, sizeof(item.name));
+        } else {
+            pkg_clean_game_name(res->name, hdd_root, res->title_id, item.name, sizeof(item.name));
+        }
         sum->items[sum->count++] = item;
     }
     sum->ok_count = 0;
@@ -2074,18 +2145,26 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
             if (!fs_path_exists(sfo_p)) continue;
 
             char ttl[128] = "", tid[16] = "", cat[8] = "";
+            int is_gd = 0;
             if (fs_read_param_sfo(sfo_p, ttl, sizeof(ttl), tid, sizeof(tid), cat, sizeof(cat)) == 0) {
-                if (strcasecmp(cat, "GD") == 0) continue; /* Gamedata/DLC tidak butuh ikon XMB */
+                if (strcasecmp(cat, "GD") == 0) is_gd = 1;
             }
-            snprintf(prog.cur_entry, sizeof(prog.cur_entry), "Memasang watermark [NS] & PIC1 (%s)...", micro_tids[m]);
-            if (on_progress) on_progress(&prog, userdata);
-            pkg_watermark_param_sfo(sfo_p, " [NS]");
-            pkg_watermark_pic1(gdir);
+            if (!is_gd) {
+                snprintf(prog.cur_entry, sizeof(prog.cur_entry), "Memasang watermark [NS] & PIC1 (%s)...", micro_tids[m]);
+                if (on_progress) on_progress(&prog, userdata);
+                pkg_watermark_param_sfo(sfo_p, " [NS]");
+                pkg_watermark_pic1(gdir);
+            } else {
+                snprintf(prog.cur_entry, sizeof(prog.cur_entry), "Mendaftarkan GameData/Patch (%s)...", micro_tids[m]);
+                if (on_progress) on_progress(&prog, userdata);
+            }
 
             char mpath[MAX_PATH_LEN], mname[64];
             snprintf(mname, sizeof(mname), "micro_%s.pkg", micro_tids[m]);
             snprintf(mpath, sizeof(mpath), "/dev_hdd0/tmp/nasiva_micro/%s", mname);
-            if (pkg_build_micro_pkg(micro_cids[m], gdir, mpath) == 0) {
+            /* HG -> contentType=5 (GameExec, muncul di XMB + simpan LIC.EDAT);
+             * GD -> contentType=4 (GameData, terdaftar di Game Data Utility agar CFW2OFW/Gembox bisa boot!) */
+            if (pkg_build_micro_pkg_ex(micro_cids[m], gdir, mpath, is_gd ? 4U : 5U) == 0) {
                 if (!has_wmm) {
                     char qerr[128] = "";
                     if (fs_queue_pkg_for_xmb(mpath, mname, NULL, NULL, NULL, qerr, sizeof(qerr)) == 0) {
