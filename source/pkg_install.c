@@ -1145,7 +1145,7 @@ static int pkg_build_micro_pkg_ex(const char *content_id, const char *install_di
     }
     uint32_t enc_data_sz = cur_off;
 
-    /* Cek apakah perlu TLV Tag 6 (InstallDirectory) di MetaHeader (mis. BLJM61357_DATAPACK) */
+    /* Cek apakah perlu TLV Tag 0x0A (InstallDirectory resmi PS3: 40 byte = 8 byte 0x00 + string 32 byte, mis. BLJM61357_DATAPACK) */
     int need_idir_tag = 0;
     uint32_t idir_val_sz = 0;
     if (install_dir && install_dir[0]) {
@@ -1156,12 +1156,9 @@ static int pkg_build_micro_pkg_ex(const char *content_id, const char *install_di
         }
         if (strcasecmp(install_dir, cid_tid) != 0) {
             size_t ilen = strlen(install_dir);
-            if (ilen >= 4 && ilen <= 48) {
+            if (ilen >= 4 && ilen <= 31) {
                 need_idir_tag = 1;
-                /* Pad (8 + idir_val_sz) agar kelipatan 16 byte supaya data_start tetap 16-byte aligned */
-                uint32_t raw_need = (uint32_t)(ilen + 1U);
-                uint32_t blk_need = (8U + raw_need + 15U) & ~15U;
-                idir_val_sz = blk_need - 8U;
+                idir_val_sz = 40U; /* 8 (tag+len) + 40 (8 zero + 32 str) = 48 byte (0x30, 16-byte aligned!) */
             }
         }
     }
@@ -1238,9 +1235,10 @@ static int pkg_build_micro_pkg_ex(const char *content_id, const char *install_di
     wr_be16(meta + 0x3E, 0U);          /* packageVersion */
 
     if (need_idir_tag) {
-        wr_be32(meta + 0x40, 6U);           /* Tag 6 = InstallDirectory */
-        wr_be32(meta + 0x44, idir_val_sz);
-        memcpy(meta + 0x48, install_dir, strlen(install_dir));
+        wr_be32(meta + 0x40, 10U);          /* Tag 0x0A = InstallDirectory resmi PS3 */
+        wr_be32(meta + 0x44, idir_val_sz);  /* 40 byte: 8 byte nol (reserved) + 32 byte string */
+        memset(meta + 0x48, 0, idir_val_sz);
+        memcpy(meta + 0x48 + 8, install_dir, strlen(install_dir));
     }
 
     /* 6) Hitung headerSHA (0x80..0x8F) & metaBlockSHA (0xC0+meta_sz) serta padding terenkripsi */
@@ -1313,10 +1311,13 @@ static int pkg_read_meta_info(PkgFile *pf, uint32_t pkg_info_off, uint32_t meta_
         if (mtype == 2U && msize == 4U && content_type_out) {
             *content_type_out = rd_be32(mbuf + pos);
         } else if ((mtype == 6U || mtype == 10U || mtype == 14U) && msize >= 4U && msize <= 64U) {
+            /* Tag 0x0A resmi PS3 diawali 8 byte 0x00 sebelum nama folder ASCII (mis. NPSM20926 / BLJM61357_DATAPACK)! */
+            size_t soff = 0;
+            while (soff < msize && mbuf[pos + soff] == 0) soff++;
             char cand[64];
             size_t clen = 0;
-            while (clen < msize && clen + 1 < sizeof(cand) && mbuf[pos + clen] != 0) {
-                cand[clen] = (char)mbuf[pos + clen];
+            while (soff + clen < msize && clen + 1 < sizeof(cand) && mbuf[pos + soff + clen] != 0) {
+                cand[clen] = (char)mbuf[pos + soff + clen];
                 clen++;
             }
             cand[clen] = '\0';
@@ -2260,15 +2261,19 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
             pkg_summary_add_or_merge(summary_out, &res, hdd_root);
         }
 
-        if (pkg_ok && title_id[0] && micro_cnt < MAX_PKG_QUEUE) { (void)extracted_sfo;
-            int dup = 0;
+        if (pkg_ok && title_id[0] && pkg_content_type != 9U && micro_cnt < MAX_PKG_QUEUE) { (void)extracted_sfo;
+            int dup_idx = -1;
             for (int m = 0; m < micro_cnt; m++) {
-                if (strcasecmp(micro_tids[m], title_id) == 0) { dup = 1; break; }
+                if (strcasecmp(micro_tids[m], title_id) == 0) { dup_idx = m; break; }
             }
-            if (!dup) {
+            if (dup_idx < 0) {
                 snprintf(micro_tids[micro_cnt], sizeof(micro_tids[micro_cnt]), "%s", title_id);
                 snprintf(micro_cids[micro_cnt], sizeof(micro_cids[micro_cnt]), "%s", content_id);
                 micro_cnt++;
+            } else if (strlen(content_id) >= 16 && content_id[6] == '-' &&
+                       strlen(title_id) == 9 && strncasecmp(content_id + 7, title_id, 9) == 0) {
+                /* Utamakan ContentID resmi milik folder ini (mis. PART7 1DGCAT-NPSM20926_00-... dibanding PART1 GEMBOX666) */
+                snprintf(micro_cids[dup_idx], sizeof(micro_cids[dup_idx]), "%s", content_id);
             }
         }
 
