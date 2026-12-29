@@ -786,7 +786,7 @@ static void resolve_pkg_dest_path(const char *hdd_root, const char *title_id,
                                   uint32_t content_type, const char *raw_name,
                                   char *out, size_t out_len) {
     /* Normalize backslashes and leading slashes */
-    char clean[256];
+    char clean[512];
     size_t j = 0;
     for (size_t i = 0; raw_name[i] && j + 1 < sizeof(clean); i++) {
         char c = (raw_name[i] == '\\') ? '/' : raw_name[i];
@@ -819,7 +819,7 @@ static void resolve_pkg_dest_path(const char *hdd_root, const char *title_id,
         return;
     }
 
-    /* Case 2: Base directory sesuai ContentType PS3 (Theme=9 -> /dev_hdd0/theme/, default -> /dev_hdd0/game/<TID>/) */
+    /* Case 2: Base directory universal sesuai tabel resmi ContentType PS3 */
     const char *segs[32];
     int seg_cnt = 0;
     char tmp[MAX_PATH_LEN];
@@ -827,6 +827,12 @@ static void resolve_pkg_dest_path(const char *hdd_root, const char *title_id,
         snprintf(tmp, sizeof(tmp), "theme/%s", clean);
     } else if (content_type == 0x0AU) {
         snprintf(tmp, sizeof(tmp), "widget/%s", clean);
+    } else if (content_type == 0x0BU) {
+        snprintf(tmp, sizeof(tmp), "exdata/%s", clean);
+    } else if (content_type == 0x0CU) {
+        snprintf(tmp, sizeof(tmp), "vsh/modules/%s", clean);
+    } else if (content_type == 0x0DU) {
+        snprintf(tmp, sizeof(tmp), "home/00000001/psn_avatar/%s", clean);
     } else {
         snprintf(tmp, sizeof(tmp), "game/%s/%s", title_id, clean);
     }
@@ -868,6 +874,40 @@ static void ensure_parent_dir(const char *file_path, char *last_dir, size_t last
             snprintf(last_dir, last_len, "%s", par);
         }
     }
+}
+
+/* Mirror file lisensi (.rap/.rif/.edat) dari /dev_hdd0/exdata/ ke semua profil /dev_hdd0/home/000000XX/exdata/
+ * agar lisensi PSN/DLC (ContentType 0x0B atau ../exdata/) langsung terbaca oleh semua user PS3! */
+static void pkg_mirror_exdata_to_homes(const char *hdd_root, const char *src_path, const char *rel_name) {
+    if (!hdd_root || !src_path || !rel_name || !rel_name[0]) return;
+    if (strcmp(hdd_root, "/dev_hdd0") != 0) return;
+    size_t flen = 0;
+    unsigned char *buf = fs_read_small_file(src_path, 4 * 1024 * 1024, &flen);
+    if (!buf || flen == 0) { free(buf); return; }
+
+    FileEntry *homes = (FileEntry *)calloc(32, sizeof(FileEntry));
+    if (homes) {
+        int hcnt = fs_list_dir("/dev_hdd0/home", homes, 32);
+        for (int i = 0; i < hcnt; i++) {
+            if (!homes[i].is_dir) continue;
+            if (strlen(homes[i].name) != 8) continue;
+            int all_hex = 1;
+            for (int c = 0; c < 8; c++) {
+                if (!isxdigit((unsigned char)homes[i].name[c])) { all_hex = 0; break; }
+            }
+            if (!all_hex) continue;
+            char dst[MAX_PATH_LEN], ld[MAX_PATH_LEN] = "";
+            snprintf(dst, sizeof(dst), "/dev_hdd0/home/%s/exdata/%s", homes[i].name, rel_name);
+            ensure_parent_dir(dst, ld, sizeof(ld));
+            PkgFile mf;
+            if (pf_open_write(&mf, dst) == 0) {
+                pf_write_all(&mf, buf, flen);
+                pf_close(&mf);
+            }
+        }
+        free(homes);
+    }
+    free(buf);
 }
 
 /* =========================================================================
@@ -1223,7 +1263,7 @@ static int pkg_build_micro_pkg_ex(const char *content_id, const char *install_di
     wr_be32(meta + 0x14, content_type);/* 5=GameExec (HG -> ikon XMB), 4=GameData (GD -> Data Pack/Update) */
     wr_be32(meta + 0x18, 3U);
     wr_be32(meta + 0x1C, 4U);
-    wr_be32(meta + 0x20, (content_type == 4U) ? 0x08U : 0x00U); /* 0x08=GameData mandiri (seperti PART6), 0x00=NotOverWrite GameExec */
+    wr_be32(meta + 0x20, 0x00U); /* 0x00 = NotOverWrite utk GameExec & GameData agar USRDIR/DLC tidak pernah terhapus! */
     wr_be32(meta + 0x24, 4U);
     wr_be32(meta + 0x28, 8U);
     wr_be16(meta + 0x2C, 0U);          /* secondaryVersion */
@@ -1873,7 +1913,7 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
         }
         snprintf(res.title_id, sizeof(res.title_id), "%s", title_id);
 
-        if (item_count == 0 || item_count > 65536 || data_sz == 0) {
+        if (item_count == 0 || item_count > 262144 || data_sz == 0) {
             pf_close(&pf);
             snprintf(res.err_msg, sizeof(res.err_msg), "Isi PKG kosong / rusak");
             if (summary_out) {
@@ -1939,7 +1979,7 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
         uint64_t name_min = UINT64_MAX, name_max = 0;
         for (uint32_t k = 0; k < item_count; k++) {
             queue_done_items++;
-            if (items[k].name_sz == 0 || items[k].name_sz >= 255) continue;
+            if (items[k].name_sz == 0 || items[k].name_sz >= 511) continue;
             uint64_t no = (uint64_t)items[k].name_off;
             uint64_t ne = no + (uint64_t)items[k].name_sz;
             if (no < name_min) name_min = no;
@@ -1969,9 +2009,9 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
         uint64_t pf_pos = UINT64_MAX;
 
         for (uint32_t k = 0; k < item_count; k++) {
-            if (items[k].name_sz == 0 || items[k].name_sz >= 255) continue;
+            if (items[k].name_sz == 0 || items[k].name_sz >= 511) continue;
 
-            uint8_t nbuf[256];
+            uint8_t nbuf[512];
             if (name_tbl && (uint64_t)items[k].name_off >= name_tbl_off &&
                 ((uint64_t)items[k].name_off - name_tbl_off) + items[k].name_sz <= name_tbl_sz) {
                 memcpy(nbuf, name_tbl + ((uint64_t)items[k].name_off - name_tbl_off), items[k].name_sz);
@@ -2242,6 +2282,10 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
             }
 #endif
             pf_close(&out_f);
+            if (pkg_ok && (pkg_content_type == 0x0BU || strncasecmp(dst_path, "/dev_hdd0/exdata/", 17) == 0)) {
+                const char *bn = strrchr(dst_path, '/');
+                if (bn && bn[1]) pkg_mirror_exdata_to_homes(hdd_root, dst_path, bn + 1);
+            }
             if (!pkg_ok) {
                 if (overall_cancel) fs_delete_recursive(dst_path);
                 break;
@@ -2261,7 +2305,7 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
             pkg_summary_add_or_merge(summary_out, &res, hdd_root);
         }
 
-        if (pkg_ok && title_id[0] && pkg_content_type != 9U && micro_cnt < MAX_PKG_QUEUE) { (void)extracted_sfo;
+        if (pkg_ok && title_id[0] && (pkg_content_type < 9U || pkg_content_type > 0x0DU) && micro_cnt < MAX_PKG_QUEUE) { (void)extracted_sfo;
             int dup_idx = -1;
             for (int m = 0; m < micro_cnt; m++) {
                 if (strcasecmp(micro_tids[m], title_id) == 0) { dup_idx = m; break; }
