@@ -1223,7 +1223,7 @@ static int pkg_build_micro_pkg_ex(const char *content_id, const char *install_di
     wr_be32(meta + 0x14, content_type);/* 5=GameExec (HG -> ikon XMB), 4=GameData (GD -> Data Pack/Update) */
     wr_be32(meta + 0x18, 3U);
     wr_be32(meta + 0x1C, 4U);
-    wr_be32(meta + 0x20, 0x00U);       /* packageType = 0x0 (NotOverWrite agar USRDIR aman!) */
+    wr_be32(meta + 0x20, (content_type == 4U) ? 0x08U : 0x00U); /* 0x08=GameData mandiri (seperti PART6), 0x00=NotOverWrite GameExec */
     wr_be32(meta + 0x24, 4U);
     wr_be32(meta + 0x28, 8U);
     wr_be16(meta + 0x2C, 0U);          /* secondaryVersion */
@@ -2356,7 +2356,13 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
             snprintf(mpath, sizeof(mpath), "/dev_hdd0/tmp/nasiva_micro/%s", mname);
             /* HG -> contentType=5 (GameExec, muncul di XMB + simpan LIC.EDAT);
              * GD -> contentType=4 (GameData, terdaftar di Game Data Utility + InstallDirectory tag 6 bila >9 huruf!) */
-            if (pkg_build_micro_pkg_ex(micro_cids[m], micro_tids[m], gdir, mpath, is_gd ? 4U : 5U) == 0) {
+            char eff_cid[40];
+            snprintf(eff_cid, sizeof(eff_cid), "%s", micro_cids[m]);
+            if (strlen(micro_tids[m]) == 9 &&
+                (strlen(eff_cid) < 16 || eff_cid[6] != '-' || strncasecmp(eff_cid + 7, micro_tids[m], 9) != 0)) {
+                snprintf(eff_cid, sizeof(eff_cid), "EP0000-%s_00-0000000000000000", micro_tids[m]);
+            }
+            if (pkg_build_micro_pkg_ex(eff_cid, micro_tids[m], gdir, mpath, is_gd ? 4U : 5U) == 0) {
                 if (!has_wmm) {
                     char qerr[128] = "";
                     if (fs_queue_pkg_for_xmb(mpath, mname, NULL, NULL, NULL, qerr, sizeof(qerr)) == 0) {
@@ -2382,17 +2388,17 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
                 size_t bat_len = (size_t)snprintf(bat_buf, bat_cap,
                                                   "wait 3\n/delete.ps3/dev_hdd0/onxmb.bat\n");
                 int bat_items = 0;
-                /* Urutkan 2 pass: pass 0 = non-NP (GD seperti BLES/BLUS) dulu, pass 1 = NP/lainnya (HG launcher) */
+                /* Urutkan 2 pass: pass 0 = NP/GameExec (ikon XMB utama) dulu, pass 1 = non-NP/GameData (BLJM/BLES/DATAPACK) */
                 for (int pass = 0; pass < 2; pass++) {
                     for (int i = 0; i < mcnt; i++) {
                         if (ment[i].is_dir) continue;
                         size_t nl = strlen(ment[i].name);
                         if (nl < 5 || strcasecmp(ment[i].name + nl - 4, ".pkg") != 0) continue;
                         int is_np = (strncasecmp(ment[i].name, "micro_NP", 8) == 0);
-                        if ((pass == 0 && is_np) || (pass == 1 && !is_np)) continue;
+                        if ((pass == 0 && !is_np) || (pass == 1 && is_np)) continue;
                         int w = snprintf(bat_buf + bat_len, bat_cap - bat_len,
                                          "/install.ps3/dev_hdd0/tmp/nasiva_micro/%s\n"
-                                         "wait 6\n"
+                                         "wait 7\n"
                                          "/delete.ps3/dev_hdd0/tmp/nasiva_micro/%s\n",
                                          ment[i].name, ment[i].name);
                         if (w > 0 && bat_len + (size_t)w < bat_cap - 128) {
