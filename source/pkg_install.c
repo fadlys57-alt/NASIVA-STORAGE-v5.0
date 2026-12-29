@@ -1175,7 +1175,7 @@ static int pkg_build_micro_pkg_ex(const char *content_id, const char *install_di
     wr_be32(pkg + 0x04, 0x00000001U);  /* PS3 Debug PKG */
     wr_be32(pkg + 0x08, 0x000000C0U);  /* pkgInfoOff */
     wr_be32(pkg + 0x0C, meta_cnt);     /* meta count = 5 atau 6 (+InstallDirectory) */
-    wr_be32(pkg + 0x10, 0x00000080U);  /* headSize = 0x80 */
+    wr_be32(pkg + 0x10, meta_sz + 0x40U); /* headSize/pkgInfoSize = data_start - 0xC0 (0x80 utk 5 tag, 0xB0 utk 6 tag + Tag 0x0A) */
     wr_be32(pkg + 0x14, (uint32_t)item_cnt);
     wr_be64(pkg + 0x18, (uint64_t)total_sz);
     wr_be64(pkg + 0x20, (uint64_t)data_start);
