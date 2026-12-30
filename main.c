@@ -158,6 +158,11 @@ static int           g_save_count      = 0;
 static int           g_saves_mode      = 0;
 static char          g_entry_titles[MAX_ENTRIES][128];
 static char          g_del_paths[256][MAX_PATH_LEN];
+static int           g_del_done_xmb_count = 0;
+static int           g_del_done_other_count = 0;
+static int           g_del_done_game_count = 0;
+static uint64_t      g_del_done_bytes = 0;
+static char          g_del_done_first_title[128] = "";
 static int           g_del_path_count  = 0;
 static int           g_del_game_count  = 0;
 static int           g_del_cache_count = 0;
@@ -604,12 +609,16 @@ static void add_device(const char *label, const char *tag, const char *path, int
 static void rebuild_devices(int rescan_ntfs) {
     if (rescan_ntfs) {
         g_ejected_fat32_mask = 0;
-        /* Mount NTFS (libntfs_ext) dulu, lalu exFAT, lalu fallback NTFS Read-Only natif ala mmCM jika ada yg terlewat */
+        /* Prioritaskan driver cepat NTFS RO (256 KB zero-copy DMA, 18-22+ MB/s) untuk semua HDD NTFS;
+         * fallback ke libntfs_ext hanya jika tidak ada partisi NTFS yg termount (mis. ext2/3/4). */
+        fs_ntfs_unmount_all();
         fs_exfat_unmount_all();
         ntfsro_unmount_all();
-        fs_ntfs_mount_all();
         fs_exfat_mount_all();
-        ntfsro_mount_all();
+        int nro = ntfsro_mount_all();
+        if (nro == 0) {
+            fs_ntfs_mount_all();
+        }
     }
     g_dev_count = 0;
     g_usb_mask = probe_usb_mask();
@@ -722,7 +731,7 @@ static void draw_main_ui(void) {
     int right_edge = SCREEN_W - PAD_X;
     gfx_text_right(right_edge, PAD_Y + 25, clk, 26.0f, COL_WHITE, 1);
     gfx_rounded_rect(right_edge - 178, PAD_Y + 2, 82, 28, 14, COL_DARK_GRAY, COL_CARD_BDR, 1);
-    gfx_text_center(right_edge - 137, PAD_Y + 21, "v7.2.3", 13.5f, COL_WHITE, 1);
+    gfx_text_center(right_edge - 137, PAD_Y + 21, "v7.3.16", 13.5f, COL_WHITE, 1);
 
     /* Baris 1 Header (realtime): CPU, RSX, FAN %, Play Time, Total Nyala & Mati Paksa */
     uint32_t up_sec = (g_start_ms > 0) ? (uint32_t)((now_ms() - g_start_ms) / 1000ULL) : 0;
@@ -1111,7 +1120,7 @@ static void draw_main_ui(void) {
         gfx_blend_rect(0, 0, SCREEN_W, SCREEN_H, COL_BLACK, 170);
         int ox = 310, oy = 190, ow = 660, oh = 310;
         gfx_rounded_rect(ox, oy, ow, oh, 20, 0xFF0E0E12, COL_WHITE, 2);
-        gfx_text_center(ox + ow / 2, oy + 54, g_pkg_count > 1 ? "Install Multi-Part Packages?" : "Install this package?", 26.0f, COL_WHITE, 1);
+        gfx_text_center(ox + ow / 2, oy + 54, g_pkg_count > 1 ? "Instal Banyak Paket PKG?" : "Instal Paket PKG Ini?", 26.0f, COL_WHITE, 1);
 
         char fn[64];
         snprintf(fn, sizeof(fn), "%.48s", g_pkg_names[0]);
@@ -1580,6 +1589,51 @@ static void draw_main_ui(void) {
         gfx_text_ttf(ox + ow - 110, fy_j + 20, "Tutup", 16.0f, COL_LIGHT, 1);
     }
 
+    /* --- MODAL 15: DELETE GAME COMPLETE POP-UP (SMART XMB CLEAN) --- */
+    if (g_focus == 15) {
+        gfx_blend_rect(0, 0, SCREEN_W, SCREEN_H, COL_BLACK, 180);
+        int ox = 200, oy = 165, ow = 880, oh = 390;
+        gfx_rounded_rect(ox, oy, ow, oh, 20, 0xFF0E1422, COL_WHITE, 2);
+
+        gfx_text_ttf(ox + 36, oy + 54, "Penghapusan Game Selesai!", 28.0f, 0xFF4ADE80, 1);
+
+        char sz_str[32], sub_str[160];
+        if (g_del_done_bytes > 0) {
+            format_bytes_str(g_del_done_bytes, sz_str, sizeof(sz_str));
+            snprintf(sub_str, sizeof(sub_str), "%d game diproses  |  Kapasitas dibebaskan: %s",
+                     g_del_done_game_count, sz_str);
+        } else {
+            snprintf(sub_str, sizeof(sub_str), "%d game berhasil diproses (%.48s)",
+                     g_del_done_game_count, g_del_done_first_title);
+        }
+        gfx_text_ttf(ox + 36, oy + 90, sub_str, 17.0f, 0xFF93C5FD, 1);
+
+        gfx_rounded_rect(ox + 32, oy + 114, ow - 64, 152, 12, 0xFF162036, 0xFF2B3A5A, 1);
+        if (g_del_done_xmb_count > 0) {
+            gfx_text_ttf(ox + 50, oy + 148, "Mode Hapus Cepat XMB Aktif (Tanpa Rebuild Database):", 16.5f, 0xFFFACC15, 1);
+            gfx_text_ttf(ox + 50, oy + 178, "- Seluruh file berat game (USRDIR) sudah dihapus penuh.", 15.5f, COL_WHITE, 0);
+            gfx_text_ttf(ox + 50, oy + 206, "- Ikon game otomatis berubah jadi MERAH (SUDAH DIHAPUS) agar mudah dicari.", 15.5f, 0xFFF87171, 1);
+            gfx_text_ttf(ox + 50, oy + 236, "- Pilih 'Keluar ke XMB', lalu tekan SEGITIGA -> Delete di ikon game (~1 dtk).", 15.5f, 0xFF4ADE80, 1);
+        } else {
+            gfx_text_ttf(ox + 50, oy + 158, "File game ISO / Folder sudah dihapus permanen dari HDD.", 16.5f, COL_WHITE, 1);
+            gfx_text_ttf(ox + 50, oy + 194, "Jika game masih tampil di daftar webMAN Games,", 15.5f, COL_SILVER, 0);
+            gfx_text_ttf(ox + 50, oy + 222, "keluar ke XMB lalu jalankan Refresh webMAN Games (~2 dtk).", 15.5f, 0xFF93C5FD, 1);
+        }
+
+        const char *m15_btns[2] = { "Tutup (OK)", "Keluar ke XMB" };
+        int bw = 270, bh = 52, gap = 36;
+        int bx0 = ox + (ow - (bw * 2 + gap)) / 2;
+        int by0 = oy + oh - 84;
+        for (int b = 0; b < 2; b++) {
+            int sel = (g_modal_btn == b);
+            uint32_t bg = sel ? COL_WHITE : 0xFF1A253D;
+            uint32_t bd = sel ? COL_WHITE : 0xFF33476E;
+            uint32_t fg = sel ? COL_BLACK : COL_WHITE;
+            gfx_rounded_rect(bx0 + b * (bw + gap), by0, bw, bh, 12, bg, bd, sel ? 2 : 1);
+            gfx_text_center(bx0 + b * (bw + gap) + bw / 2, by0 + 33, m15_btns[b], 18.0f, fg, 1);
+        }
+    }
+
     /* --- MODAL 14: DIRECT PKG INSTALL RESULT SUMMARY --- */
     if (g_focus == 14) {
         gfx_blend_rect(0, 0, SCREEN_W, SCREEN_H, COL_BLACK, 180);
@@ -1587,7 +1641,7 @@ static void draw_main_ui(void) {
         gfx_rounded_rect(ox, oy, ow, oh, 20, 0xFF0E1422, COL_WHITE, 2);
 
         char hdr[96];
-        snprintf(hdr, sizeof(hdr), "Selesai: %d berhasil, %d gagal", g_pkg_summary.ok_count, g_pkg_summary.fail_count);
+        snprintf(hdr, sizeof(hdr), "Selesai: %d game berhasil, %d gagal", g_pkg_summary.ok_count, g_pkg_summary.fail_count);
         gfx_text_ttf(ox + 34, oy + 50, hdr, 27.0f, g_pkg_summary.fail_count == 0 ? 0xFF4ADE80 : 0xFFFACC15, 1);
 
         char tot_sz[32], tot_tm[32], avg_str[128];
@@ -1597,22 +1651,32 @@ static void draw_main_ui(void) {
                  g_pkg_summary.avg_mbps, tot_sz, tot_tm);
         gfx_text_ttf(ox + 34, oy + 80, avg_str, 16.0f, 0xFF93C5FD, 1);
 
-        /* Daftar hasil setiap PKG (maksimal 7 baris tampil, bisa scroll UP/DOWN) */
-        int vis = 7;
-        int ly_p = oy + 104;
+        /* Header kolom tabel ringkasan game */
+        gfx_rounded_rect(ox + 30, oy + 96, ow - 60, 28, 8, COL_DARK_GRAY, 0, 0);
+        gfx_text_ttf(ox + 44, oy + 115, "Nama Game", 14.5f, COL_WHITE, 1);
+        gfx_text_right(ox + ow - 170, oy + 115, "Ukuran", 14.5f, COL_WHITE, 1);
+        gfx_text_right(ox + ow - 44,  oy + 115, "Waktu",  14.5f, COL_WHITE, 1);
+
+        /* Daftar hasil per game (multi-part sudah digabung jadi 1 game, maksimal 6 baris tampil, bisa scroll UP/DOWN) */
+        int vis = 6;
+        int ly_p = oy + 130;
         for (int r = 0; r < vis && (g_pkg_res_scroll + r) < g_pkg_summary.count; r++) {
             const PkgInstallResultItem *it = &g_pkg_summary.items[g_pkg_res_scroll + r];
-            int ry = ly_p + r * 36;
-            gfx_rounded_rect(ox + 30, ry, ow - 60, 32, 8, 0xFF162036, 0xFF2B3A5A, 1);
-            char nm[72];
-            snprintf(nm, sizeof(nm), "%.64s", it->name);
-            gfx_text_ttf(ox + 44, ry + 22, nm, 15.0f, COL_WHITE, 0);
+            int ry = ly_p + r * 38;
+            gfx_rounded_rect(ox + 30, ry, ow - 60, 34, 8, 0xFF162036, 0xFF2B3A5A, 1);
+            char nm[80], isz[32], idur[32];
+            if (it->parts_count > 1) snprintf(nm, sizeof(nm), "%.46s [%d part]", it->name, it->parts_count);
+            else                     snprintf(nm, sizeof(nm), "%.56s", it->name);
+            format_bytes_str(it->size_bytes, isz, sizeof(isz));
+            format_duration_str(it->elapsed_sec, idur, sizeof(idur));
+            gfx_text_ttf(ox + 44, ry + 23, nm, 15.0f, COL_WHITE, 1);
             if (it->ok) {
-                gfx_text_right(ox + ow - 44, ry + 22, "Berhasil", 15.0f, 0xFF4ADE80, 1);
+                gfx_text_right(ox + ow - 170, ry + 23, isz,  15.0f, COL_LIGHT, 1);
+                gfx_text_right(ox + ow - 44,  ry + 23, idur, 15.0f, 0xFF4ADE80, 1);
             } else {
                 char em[64];
                 snprintf(em, sizeof(em), "Gagal: %.40s", it->err_msg[0] ? it->err_msg : "Error");
-                gfx_text_right(ox + ow - 44, ry + 22, em, 14.0f, 0xFFF87171, 1);
+                gfx_text_right(ox + ow - 44, ry + 23, em, 14.0f, 0xFFF87171, 1);
             }
         }
         if (g_pkg_summary.count > vis) {
@@ -1626,7 +1690,7 @@ static void draw_main_ui(void) {
 
         char note[144];
         if (g_pkg_summary.micro_queued > 0) {
-            snprintf(note, sizeof(note), "Ikon XMB disiapkan (%d micro-PKG 1 dtk). Keluar ke XMB atau Rebuild Database jika ikon belum muncul.",
+            snprintf(note, sizeof(note), "Auto-install %d ikon XMB siap! Pilih 'Keluar ke XMB' agar ikon otomatis terpasang (1 dtk).",
                      g_pkg_summary.micro_queued);
         } else {
             snprintf(note, sizeof(note), "Instalasi selesai! Keluar ke XMB atau pilih Rebuild Database jika ikon belum muncul.");
@@ -1888,6 +1952,10 @@ static int check_pad_cancel(void *userdata) {
 static void do_refresh_devices(void) {
     gfx_clear_cover_cache();
     show_busy_modal("Scanning Devices...", "Mendeteksi HDD USB, NTFS & exFAT/GPT...", "Mohon tunggu 1-2 detik...", -1);
+    /* Bersihkan sisa onxmb.bat & micro_*.pkg dari sesi sebelumnya agar tidak menumpuk/loop */
+    if (fs_path_exists("/dev_hdd0/onxmb.bat")) fs_delete_recursive("/dev_hdd0/onxmb.bat");
+    if (fs_path_exists("/dev_hdd0/tmp/nasiva_micro")) fs_delete_recursive("/dev_hdd0/tmp/nasiva_micro");
+
     rebuild_devices(1);
     refresh_usb_header_status();
     int tot_ntfs = fs_get_ntfs_count() + ntfsro_get_count();
@@ -2615,7 +2683,7 @@ static void execute_pkg_queue(void) {
         g_focus = 0;
     } else if (rc == 0) {
         g_pkg_res_scroll = 0;
-        g_modal_btn = 0;
+        g_modal_btn = (g_pkg_summary.micro_queued > 0) ? 1 : 0;
         g_focus = 14;
     } else {
         snprintf(g_err_modal_msg, sizeof(g_err_modal_msg), "Gagal memulai instalasi PKG (kode %d).", rc);
@@ -2662,6 +2730,63 @@ static void prepare_delete_installed_games(void) {
     }
 }
 
+static int is_xmb_game_dir(const char *path) {
+    if (!path) return 0;
+    const char *pfx = "/dev_hdd0/game/";
+    size_t pl = strlen(pfx);
+    if (strncmp(path, pfx, pl) != 0) return 0;
+    const char *tid = path + pl;
+    if (!tid[0] || strchr(tid, '/') != NULL) return 0;
+    char sfo[MAX_PATH_LEN];
+    snprintf(sfo, sizeof(sfo), "%s/PARAM.SFO", path);
+    return fs_path_exists(sfo) ? 1 : 0;
+}
+
+/* Mode Hapus Cepat Game XMB:
+ * Menghapus semua file berat (USRDIR, TROPDIR, dll -> kapasitas langsung lega)
+ * tetapi menyisakan PARAM.SFO & ICON0.PNG (~20 KB) agar ikon XMB tidak rusak/abu-abu
+ * dan bisa langsung dihapus 1 detik lewat XMB (Segitiga -> Delete) tanpa Rebuild Database.
+ * Jika folder sudah kosong (hanya tersisa PARAM.SFO/ICON0.PNG), hapus total foldernya. */
+static int smart_delete_xmb_game_dir(const char *dir_path, int *done, int total_del_files) {
+    FileEntry *ents = (FileEntry *)calloc(256, sizeof(FileEntry));
+    if (!ents) {
+        fs_delete_recursive_cb(dir_path, done, total_del_files, on_delete_progress, NULL);
+        return 0;
+    }
+    int cnt = fs_list_dir(dir_path, ents, 256);
+    int deleted_heavy = 0;
+    for (int i = 0; i < cnt; i++) {
+        if (strcasecmp(ents[i].name, "PARAM.SFO") == 0 ||
+            strcasecmp(ents[i].name, "ICON0.PNG") == 0) {
+            continue;
+        }
+        char sub[MAX_PATH_LEN];
+        snprintf(sub, sizeof(sub), "%s/%s", dir_path, ents[i].name);
+        fs_delete_recursive_cb(sub, done, total_del_files, on_delete_progress, NULL);
+        deleted_heavy++;
+    }
+    free(ents);
+    if (deleted_heavy == 0) {
+        /* Sudah berupa stub ~20 KB (dihapus kedua kalinya) -> hapus total */
+        fs_delete_recursive_cb(dir_path, done, total_del_files, on_delete_progress, NULL);
+        return 0;
+    }
+    /* Ganti ICON0.PNG dengan ikon MERAH "SUDAH DIHAPUS" agar langsung mencolok di XMB */
+    size_t dlen = 0;
+    unsigned char *dbuf = fs_read_small_file("/dev_hdd0/game/NASIVA001/USRDIR/del_icon.png", 262144, &dlen);
+    if (dbuf && dlen > 0) {
+        char icon_dst[MAX_PATH_LEN];
+        snprintf(icon_dst, sizeof(icon_dst), "%s/ICON0.PNG", dir_path);
+        FILE *fp = fopen(icon_dst, "wb");
+        if (fp) {
+            fwrite(dbuf, 1, dlen, fp);
+            fclose(fp);
+        }
+        free(dbuf);
+    }
+    return 1;
+}
+
 static void execute_delete_installed_games(void) {
     int total_del_files = g_del_est_items;
     if (total_del_files < 1) {
@@ -2675,17 +2800,32 @@ static void execute_delete_installed_games(void) {
     if (total_del_files < 1) total_del_files = g_del_path_count;
     int done = 0;
     g_last_del_ui_ms = 0;
+    g_del_done_xmb_count = 0;
+    g_del_done_other_count = 0;
+    g_del_done_game_count = g_del_game_count;
+    g_del_done_bytes = g_del_total_bytes;
+    snprintf(g_del_done_first_title, sizeof(g_del_done_first_title), "%s", g_del_first_title);
+
     for (int i = 0; i < g_del_path_count; i++) {
-        fs_delete_recursive_cb(g_del_paths[i], &done, total_del_files, on_delete_progress, NULL);
+        if (is_xmb_game_dir(g_del_paths[i])) {
+            if (smart_delete_xmb_game_dir(g_del_paths[i], &done, total_del_files))
+                g_del_done_xmb_count++;
+            else
+                g_del_done_other_count++;
+        } else {
+            fs_delete_recursive_cb(g_del_paths[i], &done, total_del_files, on_delete_progress, NULL);
+            g_del_done_other_count++;
+        }
     }
     reload_files();
-    if (g_del_cache_count > 0) {
-        snprintf(g_toast, sizeof(g_toast), "Selesai! %d game (+%d gamedata/cache) dihapus. Rebuild Database jika perlu.",
-                 g_del_game_count, g_del_cache_count);
+    if (g_del_done_xmb_count > 0) {
+        snprintf(g_toast, sizeof(g_toast), "Selesai! Isi %d game XMB dihapus (sisakan PARAM.SFO). Hapus ikon di XMB (~1 dtk).",
+                 g_del_done_xmb_count);
     } else {
         snprintf(g_toast, sizeof(g_toast), "Selesai! %d game dihapus permanen.", g_del_game_count);
     }
-    g_focus = 0;
+    g_modal_btn = (g_del_done_xmb_count > 0) ? 1 : 0;
+    g_focus = 15;
 }
 
 static void trigger_rebuild_database(void) {
@@ -3057,6 +3197,10 @@ static void run_menu_action(int idx) {
             }
         }
         int done = 0;
+        int xmb_smart_cnt = 0;
+        int other_del_cnt = 0;
+        uint64_t freed_bytes = 0;
+        char first_nm[128] = "";
         g_last_del_ui_ms = 0;
         for (int i = 0; i < g_entry_count; i++) {
             if (any ? g_entries[i].selected : (i == g_entry_cur)) {
@@ -3067,11 +3211,33 @@ static void run_menu_action(int idx) {
                     size_t pl = strlen(g_cur_path);
                     snprintf(p, sizeof(p), (pl > 0 && g_cur_path[pl - 1] == '/') ? "%s%s" : "%s/%s", g_cur_path, g_entries[i].name);
                 }
-                fs_delete_recursive_cb(p, &done, total_del_files, on_delete_progress, NULL);
+                if (is_xmb_game_dir(p)) {
+                    if (!first_nm[0]) snprintf(first_nm, sizeof(first_nm), "%s", g_entries[i].name);
+                    if (g_entries[i].size > 0) freed_bytes += g_entries[i].size;
+                    if (smart_delete_xmb_game_dir(p, &done, total_del_files))
+                        xmb_smart_cnt++;
+                    else
+                        other_del_cnt++;
+                } else {
+                    if (g_entries[i].size > 0) freed_bytes += g_entries[i].size;
+                    fs_delete_recursive_cb(p, &done, total_del_files, on_delete_progress, NULL);
+                    other_del_cnt++;
+                }
             }
         }
         reload_files();
-        snprintf(g_toast, sizeof(g_toast), "Selesai! %d file/folder telah dihapus permanen.", done);
+        if (xmb_smart_cnt > 0) {
+            g_del_done_xmb_count = xmb_smart_cnt;
+            g_del_done_other_count = other_del_cnt;
+            g_del_done_game_count = xmb_smart_cnt + other_del_cnt;
+            g_del_done_bytes = freed_bytes;
+            snprintf(g_del_done_first_title, sizeof(g_del_done_first_title), "%s", first_nm);
+            snprintf(g_toast, sizeof(g_toast), "Selesai! Isi %d game XMB dihapus. Hapus ikon di XMB (~1 dtk).", xmb_smart_cnt);
+            g_modal_btn = 1;
+            g_focus = 15;
+        } else {
+            snprintf(g_toast, sizeof(g_toast), "Selesai! %d file/folder telah dihapus permanen.", done);
+        }
     } else if (idx == 11) {
         for (int i = 0; i < g_entry_count; i++) {
             g_entries[i].selected = 1;
@@ -3203,9 +3369,16 @@ int main(int argc, char *argv[]) {
             dirty = 1;
             if (p & (1 << 8)) { g_running = 0; break; }
 
-            if (g_focus == 14) {
+            if (g_focus == 15) {
+                if ((p & (1 << 10)) || (p & (1 << 11))) g_modal_btn ^= 1;
+                if (p & (1 << 2)) {
+                    if (g_modal_btn == 0) g_focus = 0;
+                    else { g_running = 0; break; }
+                }
+                if (p & (1 << 3)) g_focus = 0;
+            } else if (g_focus == 14) {
                 if ((p & (1 << 0)) && g_pkg_res_scroll > 0) g_pkg_res_scroll--;
-                if ((p & (1 << 1)) && g_pkg_res_scroll + 7 < g_pkg_summary.count) g_pkg_res_scroll++;
+                if ((p & (1 << 1)) && g_pkg_res_scroll + 6 < g_pkg_summary.count) g_pkg_res_scroll++;
                 if (p & (1 << 10)) g_modal_btn = (g_modal_btn + 2) % 3;
                 if (p & (1 << 11)) g_modal_btn = (g_modal_btn + 1) % 3;
                 if (p & (1 << 2)) {
