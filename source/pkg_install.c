@@ -952,6 +952,69 @@ static inline void wr_le32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFFU);
 }
 
+/* Baca CATEGORY, APP_VER, dan VERSION dari buffer PARAM.SFO di RAM */
+static int pkg_sfo_parse_meta_buf(const uint8_t *buf, size_t len,
+                                  char *cat_out, size_t cat_sz,
+                                  char *appver_out, size_t appver_sz,
+                                  char *ver_out, size_t ver_sz) {
+    if (cat_out && cat_sz > 0) cat_out[0] = '\0';
+    if (appver_out && appver_sz > 0) appver_out[0] = '\0';
+    if (ver_out && ver_sz > 0) ver_out[0] = '\0';
+    if (!buf || len < 20) return -1;
+    if (buf[0] != 0x00 || buf[1] != 'P' || buf[2] != 'S' || buf[3] != 'F') return -1;
+    uint32_t key_tbl  = rd_le32(buf + 8);
+    uint32_t data_tbl = rd_le32(buf + 12);
+    uint32_t entries  = rd_le32(buf + 16);
+    if (entries > 256 || (size_t)20 + (size_t)entries * 16 > len) return -1;
+    for (uint32_t i = 0; i < entries; i++) {
+        const uint8_t *ent = buf + 20 + i * 16;
+        uint16_t koff = rd_le16(ent + 0);
+        uint16_t dfmt = rd_le16(ent + 2);
+        uint32_t dmax = rd_le32(ent + 8);
+        uint32_t doff = rd_le32(ent + 12);
+        if (dfmt != 0x0204U || (size_t)key_tbl + koff >= len || (size_t)data_tbl + doff + dmax > len) continue;
+        const char *kname = (const char *)(buf + key_tbl + koff);
+        const char *val   = (const char *)(buf + data_tbl + doff);
+        if (strcmp(kname, "CATEGORY") == 0 && cat_out && cat_sz > 0) {
+            snprintf(cat_out, cat_sz, "%.*s", (int)(dmax < cat_sz ? dmax : cat_sz - 1), val);
+        } else if (strcmp(kname, "APP_VER") == 0 && appver_out && appver_sz > 0) {
+            snprintf(appver_out, appver_sz, "%.*s", (int)(dmax < appver_sz ? dmax : appver_sz - 1), val);
+        } else if (strcmp(kname, "VERSION") == 0 && ver_out && ver_sz > 0) {
+            snprintf(ver_out, ver_sz, "%.*s", (int)(dmax < ver_sz ? dmax : ver_sz - 1), val);
+        }
+    }
+    return 0;
+}
+
+/* Proteksi universal Sony VSH: jangan pernah menimpa PARAM.SFO patch (mis. APP_VER 01.03)
+ * dengan PARAM.SFO DLC berversi lebih rendah (mis. 01.00 / tanpa APP_VER) atau menimpa HG dengan GD! */
+static int pkg_should_keep_existing_sfo(const char *dst_path, const uint8_t *new_buf, size_t new_len) {
+    if (!dst_path || !new_buf || new_len < 20 || !fs_path_exists(dst_path)) return 0;
+    size_t old_len = 0;
+    uint8_t *old_buf = fs_read_small_file(dst_path, 128 * 1024, &old_len);
+    if (!old_buf || old_len < 20) { free(old_buf); return 0; }
+
+    char old_cat[16], old_av[16], old_ver[16];
+    char new_cat[16], new_av[16], new_ver[16];
+    int ok1 = pkg_sfo_parse_meta_buf(old_buf, old_len, old_cat, sizeof(old_cat), old_av, sizeof(old_av), old_ver, sizeof(old_ver));
+    int ok2 = pkg_sfo_parse_meta_buf(new_buf, new_len, new_cat, sizeof(new_cat), new_av, sizeof(new_av), new_ver, sizeof(new_ver));
+    free(old_buf);
+    if (ok1 != 0 || ok2 != 0) return 0;
+
+    /* 1) Jangan pernah ubah game utama XMB (HG) menjadi GameData (GD) karena DLC di folder yang sama */
+    if (strcasecmp(old_cat, "HG") == 0 && strcasecmp(new_cat, "GD") == 0) return 1;
+
+    /* 2) Pada kategori sama (mis. GD patch 01.03 vs GD DLC 01.00), pertahankan APP_VER/VERSION yang lebih tinggi */
+    if (strcasecmp(old_cat, new_cat) == 0) {
+        if (old_av[0] != '\0') {
+            if (new_av[0] == '\0' || strcmp(old_av, new_av) > 0) return 1;
+            if (strcmp(old_av, new_av) < 0) return 0;
+        }
+        if (old_ver[0] != '\0' && (new_ver[0] == '\0' || strcmp(old_ver, new_ver) > 0)) return 1;
+    }
+    return 0;
+}
+
 static int pkg_watermark_param_sfo(const char *sfo_path, const char *tag) {
     if (!sfo_path || !tag || !tag[0]) return -1;
     size_t sfo_len = 0;
@@ -1136,6 +1199,24 @@ static int pkg_watermark_pic1(const char *game_dir) {
 #endif
 }
 
+static uint16_t pkg_sfo_ver_to_bcd(const char *ver_str) {
+    if (!ver_str || !ver_str[0]) return 0x0100U;
+    int maj = 0, min = 0;
+    const char *dot = strchr(ver_str, '.');
+    if (dot) {
+        maj = atoi(ver_str);
+        min = atoi(dot + 1);
+    } else {
+        maj = atoi(ver_str);
+    }
+    if (maj < 0) maj = 0;
+    if (maj > 99) maj = 99;
+    if (min < 0) min = 0;
+    if (min > 99) min = 99;
+    return (uint16_t)((((maj / 10) & 0xF) << 12) | (((maj % 10) & 0xF) << 8) |
+                      (((min / 10) & 0xF) << 4)  | ((min % 10) & 0xF));
+}
+
 static int pkg_build_micro_pkg_ex(const char *content_id, const char *install_dir,
                                   const char *game_dir, const char *out_pkg_path,
                                   uint32_t content_type) {
@@ -1253,6 +1334,22 @@ static int pkg_build_micro_pkg_ex(const char *content_id, const char *install_di
     memset(pkg + 0x70, 0, 16);
     dbg_crypt_buf(pkg + 0x60, 0xFFFFFFFFFFFFFFFFULL, pkg + 0x70, 16);
 
+    /* Deteksi APP_VER dari PARAM.SFO utk DiscGamePatch (CFW2OFW 2PATCH seperti BLES00228 v01.03):
+     * Jika GameData memiliki APP_VER > 01.00 atau USRDIR/EBOOT.BIN, set Tag 0x03 = 0x10 (Patch+NotOverWrite)
+     * dan Tag 0x05 packageVersion = BCD(APP_VER) agar VSH mendaftarkan Version 1.03 (bukan '-') di Game Data Utility! */
+    char sfo_cat[16] = "", sfo_av[16] = "", sfo_ver[16] = "";
+    pkg_sfo_parse_meta_buf(sfo_buf, sfo_len, sfo_cat, sizeof(sfo_cat), sfo_av, sizeof(sfo_av), sfo_ver, sizeof(sfo_ver));
+    uint16_t pkg_ver_bcd = pkg_sfo_ver_to_bcd(sfo_av[0] ? sfo_av : sfo_ver);
+    uint32_t pkg_type_flags = 0x00U; /* 0x00 = NotOverWrite utk GameExec & GameData biasa agar USRDIR aman */
+    if (content_type == 4U) {
+        char eboot_chk[MAX_PATH_LEN];
+        snprintf(eboot_chk, sizeof(eboot_chk), "%s/USRDIR/EBOOT.BIN", game_dir);
+        int has_patch_ver = (sfo_av[0] && strcmp(sfo_av, "01.00") > 0) || fs_path_exists(eboot_chk);
+        if (has_patch_ver) {
+            pkg_type_flags = 0x10U; /* 0x10 = DiscGamePatch + NotOverWrite (daftarkan Version 1.xx di XMB tanpa hapus USRDIR!) */
+        }
+    }
+
     /* 5) Populate MetaHeader (0xC0..0xFF, 0x40 bytes) */
     uint8_t *meta = pkg + 0xC0;
     wr_be32(meta + 0x00, 1U);
@@ -1260,10 +1357,10 @@ static int pkg_build_micro_pkg_ex(const char *content_id, const char *install_di
     wr_be32(meta + 0x08, 3U);          /* drmType = 3 (Free) */
     wr_be32(meta + 0x0C, 2U);
     wr_be32(meta + 0x10, 4U);
-    wr_be32(meta + 0x14, content_type);/* 5=GameExec (HG -> ikon XMB), 4=GameData (GD -> Data Pack/Update) */
+    wr_be32(meta + 0x14, content_type);/* 5=GameExec (HG -> ikon XMB), 4=GameData (GD -> Data Pack/Patch) */
     wr_be32(meta + 0x18, 3U);
     wr_be32(meta + 0x1C, 4U);
-    wr_be32(meta + 0x20, 0x00U); /* 0x00 = NotOverWrite utk GameExec & GameData agar USRDIR/DLC tidak pernah terhapus! */
+    wr_be32(meta + 0x20, pkg_type_flags);
     wr_be32(meta + 0x24, 4U);
     wr_be32(meta + 0x28, 8U);
     wr_be16(meta + 0x2C, 0U);          /* secondaryVersion */
@@ -1272,7 +1369,7 @@ static int pkg_build_micro_pkg_ex(const char *content_id, const char *install_di
     wr_be32(meta + 0x34, 5U);
     wr_be32(meta + 0x38, 4U);
     wr_be16(meta + 0x3C, 0x1061U);     /* packagedBy */
-    wr_be16(meta + 0x3E, 0U);          /* packageVersion */
+    wr_be16(meta + 0x3E, pkg_ver_bcd); /* packageVersion BCD (mis. 0x0103 utk v01.03) */
 
     if (need_idir_tag) {
         wr_be32(meta + 0x40, 10U);          /* Tag 0x0A = InstallDirectory resmi PS3 */
@@ -2073,8 +2170,42 @@ int pkg_install_queue_direct(const char pkg_paths[][MAX_PATH_LEN],
             ensure_parent_dir(dst_path, last_dir, sizeof(last_dir));
             snprintf(prog.cur_entry, sizeof(prog.cur_entry), "%.250s", entry_name);
 
-            if (strcasecmp(entry_name, "PARAM.SFO") == 0) {
+            int is_param_sfo = (strcasecmp(entry_name, "PARAM.SFO") == 0);
+            if (!is_param_sfo) {
+                size_t dl = strlen(dst_path);
+                if (dl >= 10 && strcasecmp(dst_path + dl - 10, "/PARAM.SFO") == 0) is_param_sfo = 1;
+            }
+            if (is_param_sfo) {
                 extracted_sfo = 1;
+                /* Proteksi universal anti-downgrade PARAM.SFO (Patch 01.03 vs DLC 01.00, seperti Rock Band & CFW2OFW) */
+                if (fs_path_exists(dst_path) && items[k].data_sz >= 20 && items[k].data_sz <= (128ULL * 1024ULL)) {
+                    size_t ssz = (size_t)items[k].data_sz;
+                    uint8_t *sbuf = (uint8_t *)malloc(ssz);
+                    if (sbuf) {
+                        int rd_ok = 0;
+                        if (pf_pos == data_off + items[k].data_off || pf_seek(&pf, data_off + items[k].data_off) == 0) {
+                            if (pf_read_exact(&pf, sbuf, ssz) == (ssize_t)ssz) {
+                                pf_pos = data_off + items[k].data_off + (uint64_t)ssz;
+                                pkg_cipher_xor(&cipher, items[k].data_off, sbuf, ssz);
+                                rd_ok = 1;
+                            }
+                        }
+                        if (rd_ok) {
+                            if (!pkg_should_keep_existing_sfo(dst_path, sbuf, ssz)) {
+                                PkgFile sf;
+                                if (pf_open_write(&sf, dst_path) == 0) {
+                                    pf_write_all(&sf, sbuf, ssz);
+                                    pf_close(&sf);
+                                }
+                            }
+                            prog.pkg_copied   += (uint64_t)ssz;
+                            prog.queue_copied += (uint64_t)ssz;
+                            free(sbuf);
+                            continue;
+                        }
+                        free(sbuf);
+                    }
+                }
             }
 
             PkgFile out_f;
